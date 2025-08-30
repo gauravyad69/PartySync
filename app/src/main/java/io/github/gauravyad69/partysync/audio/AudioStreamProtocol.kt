@@ -25,6 +25,11 @@ import java.util.concurrent.atomic.AtomicInteger
 class AudioStreamProtocol {
     private val tag = "AudioStreamProtocol"
 
+    init {
+        // Prefer IPv6 for UDP sockets to match client socket behavior
+        System.setProperty("java.net.preferIPv6Addresses", "true")
+    }
+
     // Network configuration
     companion object {
         const val DEFAULT_AUDIO_PORT = 8889  // Different port to avoid conflict with WiFi Direct
@@ -67,13 +72,15 @@ class AudioStreamProtocol {
         }
 
         return try {
-            // Create UDP server socket
+            // Create UDP server socket (force IPv4)
             val socketAddress = if (bindAddress != null) {
                 Log.d(tag, "Binding server socket to specific address: $bindAddress:$port")
                 InetSocketAddress(bindAddress, port)
             } else {
-                Log.d(tag, "Binding server socket to all interfaces on port $port")
-                InetSocketAddress(port)
+                Log.d(tag, "Binding server socket to IPv4 0.0.0.0:$port")
+                // Force IPv4 using Inet4Address
+                val ipv4Any = java.net.Inet4Address.getByAddress(byteArrayOf(0, 0, 0, 0))
+                InetSocketAddress(ipv4Any, port)
             }
             
             serverSocket = DatagramSocket(socketAddress)
@@ -87,7 +94,15 @@ class AudioStreamProtocol {
             isRunning = true
 
             // Start server receive loop
-            protocolScope.launch { serverReceiveLoop() }
+            Log.d(tag, "About to start server receive loop...")
+            protocolScope.launch { 
+                Log.d(tag, "Server receive loop coroutine started")
+                try {
+                    serverReceiveLoop() 
+                } catch (e: Exception) {
+                    Log.e(tag, "Server receive loop crashed", e)
+                }
+            }
 
             // Start cleanup task
             protocolScope.launch { cleanupTask() }
@@ -111,8 +126,11 @@ class AudioStreamProtocol {
         }
 
         return try {
-            // Create client socket (will bind to random port)
-            serverSocket = DatagramSocket()
+            // Create client socket bound to IPv4 explicitly
+            // Use Inet4Address to force IPv4 binding
+            val loopback = java.net.Inet4Address.getLoopbackAddress()
+            val anyLocal = java.net.Inet4Address.getByAddress(byteArrayOf(0, 0, 0, 0))
+            serverSocket = DatagramSocket(InetSocketAddress(anyLocal, 0))
             serverSocket?.soTimeout = 1000
 
             isRunning = true
@@ -273,12 +291,19 @@ class AudioStreamProtocol {
      * Server receive loop - handles incoming packets from clients
      */
     private suspend fun serverReceiveLoop() {
+        Log.d(tag, "Server receive loop started")
+        Log.d(tag, "Server socket bound to: ${serverSocket?.localSocketAddress}")
+        Log.d(tag, "Is server socket bound: ${serverSocket?.isBound}")
+        Log.d(tag, "Is server socket closed: ${serverSocket?.isClosed}")
+        
         val buffer = ByteArray(AudioPacket.MAX_PACKET_SIZE)
 
         while (isRunning) {
             try {
+                Log.v(tag, "Server waiting for packet...")
                 val datagramPacket = DatagramPacket(buffer, buffer.size)
                 serverSocket?.receive(datagramPacket)
+                Log.v(tag, "Server received a packet!")
 
                 val clientAddress = datagramPacket.socketAddress as InetSocketAddress
                 val clientKey = "${clientAddress.address.hostAddress}:${clientAddress.port}"
