@@ -182,6 +182,14 @@ class AudioStreamProtocol {
 
         val packetBytes = packet.toBytes()
         val clients = clientAddresses.values.toList()
+        
+        if (clients.isEmpty()) {
+            // Only log occasionally to avoid spam
+            if (sequenceCounter.get() % 100 == 1) {
+                Log.w(tag, "No clients connected - not broadcasting audio packet")
+            }
+            return
+        }
 
         for (clientAddress in clients) {
             try {
@@ -259,6 +267,8 @@ class AudioStreamProtocol {
                 val clientAddress = datagramPacket.socketAddress as InetSocketAddress
                 val clientKey = "${clientAddress.address.hostAddress}:${clientAddress.port}"
 
+                Log.d(tag, "Received packet from $clientKey (${datagramPacket.length} bytes)")
+
                 // Register new client
                 if (!clientAddresses.containsKey(clientKey)) {
                     clientAddresses[clientKey] = clientAddress
@@ -272,6 +282,7 @@ class AudioStreamProtocol {
                 val audioPacket = AudioPacket.fromBytes(packetData)
 
                 if (audioPacket != null && audioPacket.isValid()) {
+                    Log.d(tag, "Valid audio packet from $clientKey, seq: ${audioPacket.sequenceNumber}")
                     onAudioPacketReceived?.invoke(audioPacket, clientKey)
 
                     // Update client stats
@@ -309,10 +320,13 @@ class AudioStreamProtocol {
                 val serverAddress = datagramPacket.socketAddress as InetSocketAddress
                 val serverKey = "${serverAddress.address.hostAddress}:${serverAddress.port}"
 
+                Log.d(tag, "Client received packet from $serverKey (${datagramPacket.length} bytes)")
+
                 val packetData = buffer.copyOf(datagramPacket.length)
                 val audioPacket = AudioPacket.fromBytes(packetData)
 
                 if (audioPacket != null && audioPacket.isValid()) {
+                    Log.d(tag, "Client received valid audio packet, seq: ${audioPacket.sequenceNumber}")
                     onAudioPacketReceived?.invoke(audioPacket, serverKey)
 
                     _streamStats.value = _streamStats.value.copy(

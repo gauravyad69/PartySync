@@ -178,6 +178,8 @@ class AudioPlaybackManager {
             return
         }
         
+        Log.d(tag, "Received audio packet: seq=${packet.sequenceNumber}, size=${packet.audioData.size}")
+        
         synchronized(bufferLock) {
             // Initialize base timestamp on first packet
             if (baseTimestamp == 0L) {
