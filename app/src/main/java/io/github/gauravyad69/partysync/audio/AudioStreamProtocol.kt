@@ -60,7 +60,7 @@ class AudioStreamProtocol {
     /**
      * Start as audio stream server (host)
      */
-    fun startAsServer(port: Int = DEFAULT_AUDIO_PORT): Boolean {
+    fun startAsServer(port: Int = DEFAULT_AUDIO_PORT, bindAddress: String? = null): Boolean {
         if (isRunning) {
             Log.w(tag, "Stream protocol already running")
             return true
@@ -68,7 +68,15 @@ class AudioStreamProtocol {
 
         return try {
             // Create UDP server socket
-            serverSocket = DatagramSocket(port)
+            val socketAddress = if (bindAddress != null) {
+                Log.d(tag, "Binding server socket to specific address: $bindAddress:$port")
+                InetSocketAddress(bindAddress, port)
+            } else {
+                Log.d(tag, "Binding server socket to all interfaces on port $port")
+                InetSocketAddress(port)
+            }
+            
+            serverSocket = DatagramSocket(socketAddress)
             serverSocket?.soTimeout = 1000 // 1 second timeout for receive
 
             // Create multicast socket for discovery
@@ -125,8 +133,13 @@ class AudioStreamProtocol {
      * Register client with server by sending a connection packet
      */
     fun registerWithServer(serverAddress: InetSocketAddress) {
+        Log.d(tag, "Attempting to register with server at $serverAddress")
+        Log.d(tag, "Client socket bound to: ${serverSocket?.localSocketAddress}")
+        Log.d(tag, "Is client socket bound: ${serverSocket?.isBound}")
+        Log.d(tag, "Is client socket closed: ${serverSocket?.isClosed}")
+        
         if (!isRunning || serverSocket == null) {
-            Log.w(tag, "Cannot register - client not running")
+            Log.w(tag, "Cannot register - client not running (isRunning=$isRunning, socket=$serverSocket)")
             return
         }
 
@@ -150,6 +163,8 @@ class AudioStreamProtocol {
                 return
             }
 
+            Log.d(tag, "Registration packet created (${packetBytes.size} bytes)")
+            
             val datagramPacket = DatagramPacket(
                 packetBytes,
                 packetBytes.size,
@@ -159,6 +174,7 @@ class AudioStreamProtocol {
 
             serverSocket?.send(datagramPacket)
             Log.d(tag, "Registration packet sent to ${serverAddress.address}:${serverAddress.port}")
+            Log.d(tag, "Registration complete - client should now be registered")
         } catch (e: Exception) {
             Log.e(tag, "Failed to register with server", e)
         }

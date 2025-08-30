@@ -160,7 +160,7 @@ class AudioStreamingManager(
             return false
         }
         
-        if (!audioStreamProtocol.startAsServer()) {
+        if (!audioStreamProtocol.startAsServer(bindAddress = _streamingConfig.value?.hostAddress)) {
             Log.e(tag, "Failed to start audio stream server")
             return false
         }
@@ -197,7 +197,7 @@ class AudioStreamingManager(
             return false
         }
         
-        if (!audioStreamProtocol.startAsServer()) {
+        if (!audioStreamProtocol.startAsServer(bindAddress = _streamingConfig.value?.hostAddress)) {
             Log.e(tag, "Failed to start audio stream server")
             return false
         }

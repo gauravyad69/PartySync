@@ -77,7 +77,8 @@ data class AudioStreamingConfig(
     val connectionType: io.github.gauravyad69.partysync.network.ConnectionType,
     val roomName: String,
     val audioQuality: AudioQuality = AudioQuality.STANDARD,
-    val maxClients: Int = 8
+    val maxClients: Int = 8,
+    val hostAddress: String? = null  // For WiFi Direct host binding
 )
 
 /**

@@ -18,12 +18,12 @@ import io.github.gauravyad69.partysync.network.wifi.WiFiDirectConnection
 import io.github.gauravyad69.partysync.session.SessionManager
 import io.github.gauravyad69.partysync.sync.SyncManager
 import io.github.gauravyad69.partysync.utils.PermissionHandler
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.net.InetSocketAddress
 
@@ -38,84 +38,85 @@ data class JoinUiState(
     val hasPermissions: Boolean = false,
     // New audio playback states
     val isPlayingAudio: Boolean = false,
+    val isWaitingForServerAddress: Boolean = false, // Indicates waiting for WiFi Direct server IP
     val bufferLevel: Float = 0f,
     val playbackLatency: Long = 0L,
     val playbackStats: PlaybackStats? = null
 )
 
 class JoinViewModel(application: Application) : AndroidViewModel(application) {
-    
+
     private val networkManager = NetworkManager(application)
     private val audioStreamer = ExoPlayerAudioStreamer(application)
     val permissionHandler = PermissionHandler(application)
-    
+
     // New audio playback components
     private val audioPlaybackManager = AudioPlaybackManager()
     private val audioStreamProtocol = AudioStreamProtocol()
-    
+
     // Session management
     private val sessionManager = SessionManager(application)
-    
+
     private var currentConnection: NetworkConnection? = null
     private var syncManager: SyncManager? = null
     private var hostAudioAddress: InetSocketAddress? = null
     private var serverAddress: String? = null  // Track the actual server IP address for restart
     private var currentConnectionType: ConnectionType = ConnectionType.WiFiDirect
     private var isObservingServerAddress = false  // Prevent duplicate observations
-    
+
     private val _uiState = MutableStateFlow(JoinUiState())
     val uiState: StateFlow<JoinUiState> = _uiState.asStateFlow()
-    
+
     init {
         checkPermissions()
         observePlaybackState()
         initializeAudioPlayback()
     }
-    
+
     private fun initializeAudioPlayback() {
         // Initialize audio playback manager
         audioPlaybackManager.initialize()
-        
+
         // Observe audio playback states
         viewModelScope.launch {
             audioPlaybackManager.isPlaying.collectLatest { isPlaying ->
                 _uiState.value = _uiState.value.copy(isPlayingAudio = isPlaying)
             }
         }
-        
+
         viewModelScope.launch {
             audioPlaybackManager.bufferLevel.collectLatest { level ->
                 _uiState.value = _uiState.value.copy(bufferLevel = level)
             }
         }
-        
+
         viewModelScope.launch {
             audioPlaybackManager.playbackLatency.collectLatest { latency ->
                 _uiState.value = _uiState.value.copy(playbackLatency = latency)
             }
         }
-        
+
         // Set up audio stream protocol for receiving
         audioStreamProtocol.setOnAudioPacketReceived { packet, hostId ->
             // Add received audio packet to playback buffer
             audioPlaybackManager.addAudioPacket(packet)
         }
-        
+
         Log.d("JoinViewModel", "Audio playback initialization completed")
     }
-    
+
     private fun checkPermissions() {
         _uiState.value = _uiState.value.copy(
             hasPermissions = permissionHandler.hasAllPermissions()
         )
     }
-    
+
     fun onPermissionsResult(granted: Boolean) {
         _uiState.value = _uiState.value.copy(hasPermissions = granted)
     }
-    
+
     // New audio playback functions
-    
+
     /**
      * Start receiving and playing audio stream from host
      */
@@ -124,57 +125,69 @@ class JoinViewModel(application: Application) : AndroidViewModel(application) {
             Log.w("JoinViewModel", "Cannot start audio playback - missing permissions")
             return
         }
-        
+
         if (!_uiState.value.isConnected) {
             Log.w("JoinViewModel", "Cannot start audio playback - not connected to host")
             return
         }
         
+        if (_uiState.value.isPlayingAudio) {
+            Log.w("JoinViewModel", "Audio playback already started")
+            return
+        }
+
         Log.d("JoinViewModel", "Starting audio playback with host: $hostAddress:$port")
-        
+
         // Validate that hostAddress looks like an IP address
         if (!isValidIPAddress(hostAddress)) {
             Log.e("JoinViewModel", "Invalid IP address: $hostAddress")
             return
         }
-        
+
         // Store the server address for future restarts
         serverAddress = hostAddress
         
+        // Set playing state immediately to prevent duplicate calls
+        _uiState.value = _uiState.value.copy(isPlayingAudio = true)
+
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 // Parse host address on background thread
                 hostAudioAddress = InetSocketAddress(hostAddress, port)
-                
+
                 // Start audio stream client
                 if (!audioStreamProtocol.startAsClient()) {
                     Log.e("JoinViewModel", "Failed to start audio stream client")
+                    // Reset state on failure
+                    withContext(Dispatchers.Main) {
+                        _uiState.value = _uiState.value.copy(isPlayingAudio = false)
+                    }
                     return@launch
                 }
-                
+
                 // Register with the server
                 audioStreamProtocol.registerWithServer(hostAudioAddress!!)
-                
+
                 // Set up packet reception
                 audioStreamProtocol.setOnAudioPacketReceived { packet, _ ->
                     audioPlaybackManager.addAudioPacket(packet)
                 }
-                
+
                 // Start audio playback
                 audioPlaybackManager.startPlayback()
-                
+
                 Log.d("JoinViewModel", "Audio playback started for host: $hostAddress:$port")
-                
-                // Update UI state
-                withContext(Dispatchers.Main) {
-                    _uiState.value = _uiState.value.copy(isPlayingAudio = true)
-                }
+
             } catch (e: Exception) {
                 Log.e("JoinViewModel", "Failed to start audio playback", e)
+                // Reset state on failure
+                withContext(Dispatchers.Main) {
+                    _uiState.value = _uiState.value.copy(isPlayingAudio = false)
+                }
             }
         }
     }
-    
+
     /**
      * Stop audio playback
      */
@@ -184,29 +197,39 @@ class JoinViewModel(application: Application) : AndroidViewModel(application) {
         hostAudioAddress = null
         Log.d("JoinViewModel", "Audio playback stopped")
     }
-    
+
     /**
      * Restart audio playback with the currently connected host
      */
     fun restartAudioPlayback() {
         // Prioritize the stored server address from WiFi Direct
         val hostAddress = serverAddress ?: _uiState.value.connectedHostAddress
-        
+
         if (hostAddress.isNullOrEmpty()) {
             Log.w("JoinViewModel", "No host address available for restart - waiting for connection")
             return
         }
-        
+
         // Don't attempt restart with invalid IP addresses (MAC addresses)
         if (!isValidIPAddress(hostAddress)) {
-            Log.w("JoinViewModel", "Invalid IP address for restart: $hostAddress - waiting for proper WiFi Direct IP")
-            
+            Log.w(
+                "JoinViewModel",
+                "Invalid IP address for restart: $hostAddress - waiting for proper WiFi Direct IP"
+            )
+
+            // Set waiting state for UI feedback
+            _uiState.value = _uiState.value.copy(isWaitingForServerAddress = true)
+
             // For WiFi Direct connections, try to re-observe the server address
             if (currentConnectionType == ConnectionType.WiFiDirect && currentConnection is WiFiDirectConnection) {
                 viewModelScope.launch {
-                    currentConnection.serverAddress.collectLatest { newServerAddress ->
+                    (currentConnection as WiFiDirectConnection).serverAddress.collectLatest { newServerAddress ->
                         if (!newServerAddress.isNullOrEmpty() && isValidIPAddress(newServerAddress)) {
-                            Log.d("JoinViewModel", "Got valid server address for restart: $newServerAddress")
+                            Log.d(
+                                "JoinViewModel",
+                                "Got valid server address for restart: $newServerAddress"
+                            )
+                            _uiState.value = _uiState.value.copy(isWaitingForServerAddress = false)
                             startAudioPlayback(newServerAddress)
                         }
                     }
@@ -214,11 +237,11 @@ class JoinViewModel(application: Application) : AndroidViewModel(application) {
             }
             return
         }
-        
+
         Log.d("JoinViewModel", "Restarting audio playback with address: $hostAddress")
         startAudioPlayback(hostAddress)
     }
-    
+
     /**
      * Clear audio buffer (useful for resync)
      */
@@ -226,40 +249,40 @@ class JoinViewModel(application: Application) : AndroidViewModel(application) {
         audioPlaybackManager.clearBuffer()
         Log.d("JoinViewModel", "Audio buffer cleared")
     }
-    
+
     /**
      * Get current playback statistics
      */
     fun getPlaybackStats(): PlaybackStats {
         return audioPlaybackManager.getPlaybackStats()
     }
-    
+
     /**
      * Request permissions for audio recording
      */
     fun requestPermissions() {
         checkPermissions()
     }
-    
+
     // Existing functions
-    
+
     fun startScanning(connectionType: ConnectionType = ConnectionType.WiFiDirect) {
         // Store the current connection type
         currentConnectionType = connectionType
-        
+
         if (!permissionHandler.hasAllPermissions()) {
             return
         }
-        
+
         viewModelScope.launch {
             try {
                 _uiState.value = _uiState.value.copy(isScanning = true)
-                
+
                 val connection = networkManager.createConnection(connectionType)
                 currentConnection = connection
-                
+
                 observeConnectionState(connection)
-                
+
                 connection.discoverHosts().collectLatest { hosts ->
                     _uiState.value = _uiState.value.copy(
                         availableHosts = hosts,
@@ -274,13 +297,13 @@ class JoinViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
     }
-    
+
     fun joinHost(device: NetworkDevice) {
         viewModelScope.launch {
             try {
                 currentConnection?.let { connection ->
                     val result = connection.connectToHost(device)
-                    
+
                     if (result.isSuccess) {
                         _uiState.value = _uiState.value.copy(
                             connectionState = ConnectionState.Connected,
@@ -292,21 +315,24 @@ class JoinViewModel(application: Application) : AndroidViewModel(application) {
                             roomCode = device.name, // Using device name as room identifier
                             connectionType = currentConnectionType
                         )
-                        
+
                         syncManager = SyncManager(
                             networkConnection = connection,
                             audioStreamer = audioStreamer,
                             isHost = false,
                             scope = viewModelScope
                         )
-                        
+
                         // Start audio playback with the correct server IP
                         // For WiFi Direct, wait for the server address to be available
                         if (connection is WiFiDirectConnection) {
                             viewModelScope.launch {
                                 connection.serverAddress.collectLatest { serverAddress ->
                                     if (!serverAddress.isNullOrEmpty()) {
-                                        Log.d("JoinViewModel", "Using server address: $serverAddress")
+                                        Log.d(
+                                            "JoinViewModel",
+                                            "Using server address: $serverAddress"
+                                        )
                                         startAudioPlayback(serverAddress)
                                     }
                                 }
@@ -315,10 +341,10 @@ class JoinViewModel(application: Application) : AndroidViewModel(application) {
                             // For other connection types, use device address (fallback)
                             startAudioPlayback(device.address)
                         }
-                        
+
                         // Ensure continuous observation for reconnections
                         ensureWifiDirectServerAddressObservation()
-                        
+
                         Log.d("JoinViewModel", "Successfully joined host: ${device.name}")
                     }
                 }
@@ -330,20 +356,20 @@ class JoinViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
     }
-    
+
     fun disconnect() {
         Log.d("JoinViewModel", "Disconnecting from host")
-        
+
         // Stop audio playback first
         stopAudioPlayback()
-        
+
         viewModelScope.launch {
             networkManager.disconnect()
             currentConnection = null
             syncManager = null
             serverAddress = null  // Clear the stored server address
             isObservingServerAddress = false  // Reset observation flag
-            
+
             _uiState.value = _uiState.value.copy(
                 isConnected = false,
                 connectedHostName = "",
@@ -351,25 +377,26 @@ class JoinViewModel(application: Application) : AndroidViewModel(application) {
                 connectionState = ConnectionState.Disconnected,
                 availableHosts = emptyList(),
                 isPlayingAudio = false,
+                isWaitingForServerAddress = false, // Clear waiting state
                 bufferLevel = 0f,
                 playbackLatency = 0L
             )
-            
+
             // Stop session notification
             sessionManager.stopSession()
         }
     }
-    
+
     fun refreshHosts() {
         _uiState.value = _uiState.value.copy(availableHosts = emptyList())
         startScanning()
     }
-    
+
     private fun observeConnectionState(connection: NetworkConnection) {
         viewModelScope.launch {
             connection.connectionState.collectLatest { state: ConnectionState ->
                 _uiState.value = _uiState.value.copy(connectionState = state)
-                
+
                 // When connection becomes established, ensure WiFi Direct server address observation
                 if (state == ConnectionState.Connected && currentConnectionType == ConnectionType.WiFiDirect) {
                     ensureWifiDirectServerAddressObservation()
@@ -377,7 +404,7 @@ class JoinViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
     }
-    
+
     private fun observePlaybackState() {
         viewModelScope.launch {
             audioStreamer.getPlaybackState().collectLatest { playback: SyncedPlayback ->
@@ -385,7 +412,7 @@ class JoinViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
     }
-    
+
     /**
      * Ensure we're observing the WiFi Direct server address for reconnections
      */
@@ -393,18 +420,22 @@ class JoinViewModel(application: Application) : AndroidViewModel(application) {
         if (isObservingServerAddress || currentConnectionType != ConnectionType.WiFiDirect || currentConnection !is WiFiDirectConnection) {
             return
         }
-        
+
         isObservingServerAddress = true
         viewModelScope.launch {
             try {
-                currentConnection.serverAddress.collectLatest { serverAddress ->
+                (currentConnection as WiFiDirectConnection).serverAddress.collectLatest { serverAddress ->
                     if (!serverAddress.isNullOrEmpty() && isValidIPAddress(serverAddress)) {
                         Log.d("JoinViewModel", "WiFi Direct server address updated: $serverAddress")
                         this@JoinViewModel.serverAddress = serverAddress
-                        
+                        _uiState.value = _uiState.value.copy(isWaitingForServerAddress = false)
+
                         // If we're connected but not playing audio, auto-start it
                         if (_uiState.value.isConnected && !_uiState.value.isPlayingAudio) {
-                            Log.d("JoinViewModel", "Auto-starting audio playback with new server address")
+                            Log.d(
+                                "JoinViewModel",
+                                "Auto-starting audio playback with new server address"
+                            )
                             startAudioPlayback(serverAddress)
                         }
                     }
@@ -414,7 +445,7 @@ class JoinViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
     }
-    
+
     private fun isValidIPAddress(address: String): Boolean {
         return try {
             val parts = address.split(".")
@@ -428,21 +459,21 @@ class JoinViewModel(application: Application) : AndroidViewModel(application) {
             false
         }
     }
-    
+
     override fun onCleared() {
         super.onCleared()
-        
+
         // Clean up audio playback resources
         audioPlaybackManager.release()
         audioStreamProtocol.stop()
-        
+
         // Clean up existing resources
         audioStreamer.release()
         sessionManager.cleanup()
         viewModelScope.launch {
             networkManager.disconnect()
         }
-        
+
         Log.d("JoinViewModel", "ViewModel cleared and resources released")
     }
 }

@@ -665,19 +665,24 @@ private fun ConnectedScreen(
                         onClick = {
                             if (uiState.isPlayingAudio) {
                                 viewModel.stopAudioPlayback()
-                            } else {
-                                // Restart playback using the stored host address
+                            } else if (!uiState.isWaitingForServerAddress) {
+                                // Only allow restart if we're not waiting for server address
                                 viewModel.restartAudioPlayback()
                             }
                         },
                         modifier = Modifier.weight(1f),
+                        enabled = !uiState.isWaitingForServerAddress || uiState.isPlayingAudio,
                         colors = if (uiState.isPlayingAudio) {
                             ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
                         } else {
                             ButtonDefaults.buttonColors()
                         }
                     ) {
-                        Text(if (uiState.isPlayingAudio) "Stop Audio" else "Start Audio")
+                        Text(
+                            if (uiState.isPlayingAudio) "Stop Audio" 
+                            else if (uiState.isWaitingForServerAddress) "Connecting..." 
+                            else "Start Audio"
+                        )
                     }
                 }
             }
