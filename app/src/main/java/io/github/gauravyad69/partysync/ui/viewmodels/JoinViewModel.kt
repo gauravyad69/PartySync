@@ -7,6 +7,7 @@ import androidx.lifecycle.viewModelScope
 import io.github.gauravyad69.partysync.audio.AudioPlaybackManager
 import io.github.gauravyad69.partysync.audio.AudioStreamProtocol
 import io.github.gauravyad69.partysync.audio.ExoPlayerAudioStreamer
+import io.github.gauravyad69.partysync.audio.KtorAudioStreamProtocol
 import io.github.gauravyad69.partysync.audio.PlaybackStats
 import io.github.gauravyad69.partysync.audio.SyncedPlayback
 import io.github.gauravyad69.partysync.network.ConnectionState
@@ -25,6 +26,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import timber.log.Timber
 import java.net.InetSocketAddress
 
 data class JoinUiState(
@@ -50,9 +52,10 @@ class JoinViewModel(application: Application) : AndroidViewModel(application) {
     private val audioStreamer = ExoPlayerAudioStreamer(application)
     val permissionHandler = PermissionHandler(application)
 
-    // New audio playback components
+    // New audio playback components - using Ktor for improved networking
     private val audioPlaybackManager = AudioPlaybackManager()
-    private val audioStreamProtocol = AudioStreamProtocol()
+    private val ktorAudioStreamProtocol = KtorAudioStreamProtocol()
+    private val audioStreamProtocol = AudioStreamProtocol() // Legacy fallback
 
     // Session management
     private val sessionManager = SessionManager(application)
@@ -63,6 +66,7 @@ class JoinViewModel(application: Application) : AndroidViewModel(application) {
     private var serverAddress: String? = null  // Track the actual server IP address for restart
     private var currentConnectionType: ConnectionType = ConnectionType.WiFiDirect
     private var isObservingServerAddress = false  // Prevent duplicate observations
+    private var useKtorProtocol = true  // Flag to determine which protocol to use
 
     private val _uiState = MutableStateFlow(JoinUiState())
     val uiState: StateFlow<JoinUiState> = _uiState.asStateFlow()
@@ -74,8 +78,8 @@ class JoinViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun initializeAudioPlayback() {
-        Log.d("JoinViewModel", "=== INITIALIZING AUDIO PLAYBACK ===")
-        
+        Timber.d("=== INITIALIZING AUDIO PLAYBACK ===")
+
         // Initialize audio playback manager
         val initResult = audioPlaybackManager.initialize()
         Log.d("JoinViewModel", "AudioPlaybackManager initialization result: $initResult")
@@ -106,7 +110,10 @@ class JoinViewModel(application: Application) : AndroidViewModel(application) {
         Log.d("JoinViewModel", "Setting up audio packet callback...")
         audioStreamProtocol.setOnAudioPacketReceived { packet, hostId ->
             Log.d("JoinViewModel", "=== AUDIO PACKET RECEIVED CALLBACK ===")
-            Log.d("JoinViewModel", "Received audio packet from $hostId: seq=${packet.sequenceNumber}, size=${packet.audioData.size}")
+            Log.d(
+                "JoinViewModel",
+                "Received audio packet from $hostId: seq=${packet.sequenceNumber}, size=${packet.audioData.size}"
+            )
             // Add received audio packet to playback buffer
             audioPlaybackManager.addAudioPacket(packet)
         }
@@ -139,7 +146,7 @@ class JoinViewModel(application: Application) : AndroidViewModel(application) {
             Log.w("JoinViewModel", "Cannot start audio playback - not connected to host")
             return
         }
-        
+
         if (_uiState.value.isPlayingAudio) {
             Log.w("JoinViewModel", "Audio playback already started")
             return
@@ -155,7 +162,7 @@ class JoinViewModel(application: Application) : AndroidViewModel(application) {
 
         // Store the server address for future restarts
         serverAddress = hostAddress
-        
+
         // Set playing state immediately to prevent duplicate calls
         _uiState.value = _uiState.value.copy(isPlayingAudio = true)
 
@@ -163,20 +170,26 @@ class JoinViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 Log.d("JoinViewModel", "=== STARTING AUDIO PLAYBACK ===")
                 Log.d("JoinViewModel", "Host address: $hostAddress, port: $port")
-                
+
                 // Test UDP connectivity first
-                Log.d("JoinViewModel", "Testing UDP connectivity...")
+                Timber.d("Testing UDP connectivity...")
                 val connectivityTest = testUdpConnectivity(hostAddress, port)
-                Log.d("JoinViewModel", "UDP connectivity test result: $connectivityTest")
-                
+                Timber.d("UDP connectivity test result: $connectivityTest")
+
                 // Parse host address on background thread
                 hostAudioAddress = InetSocketAddress(hostAddress, port)
-                Log.d("JoinViewModel", "Resolved host address: $hostAudioAddress")
+                Timber.d("Resolved host address: $hostAudioAddress")
 
-                // Start audio stream client
-                Log.d("JoinViewModel", "Starting audio stream client...")
-                if (!audioStreamProtocol.startAsClient()) {
-                    Log.e("JoinViewModel", "Failed to start audio stream client")
+                // Start audio stream client with Ktor
+                Timber.d("Starting audio stream client via Ktor...")
+                val clientResult = if (useKtorProtocol) {
+                    ktorAudioStreamProtocol.startAsClient()
+                } else {
+                    Result.success(audioStreamProtocol.startAsClient())
+                }
+
+                if (clientResult.isFailure) {
+                    Timber.e("Failed to start audio stream client: ${clientResult.exceptionOrNull()}")
                     // Reset state on failure
                     withContext(Dispatchers.Main) {
                         _uiState.value = _uiState.value.copy(isPlayingAudio = false)
@@ -184,25 +197,40 @@ class JoinViewModel(application: Application) : AndroidViewModel(application) {
                     return@launch
                 }
 
-                Log.d("JoinViewModel", "Registering with server...")
+                Timber.d("Registering with server...")
                 // Register with the server
-                audioStreamProtocol.registerWithServer(hostAudioAddress!!)
-
-                Log.d("JoinViewModel", "Setting up packet reception callback (again for safety)...")
-                // Set up packet reception
-                audioStreamProtocol.setOnAudioPacketReceived { packet, hostId ->
-                    Log.d("JoinViewModel", "Audio packet received in startAudioPlayback callback: seq=${packet.sequenceNumber}")
-                    audioPlaybackManager.addAudioPacket(packet)
+                val registerResult = if (useKtorProtocol) {
+                    ktorAudioStreamProtocol.registerWithServer(hostAddress, port)
+                } else {
+                    audioStreamProtocol.registerWithServer(hostAudioAddress!!)
                 }
 
-                Log.d("JoinViewModel", "Starting audio playback manager...")
+                if (!registerResult) {
+                    Timber.e("Failed to register with server")
+                }
+
+                Timber.d("Setting up packet reception callback (again for safety)...")
+                // Set up packet reception
+                if (useKtorProtocol) {
+                    ktorAudioStreamProtocol.setOnAudioPacketReceived { packet, hostId ->
+                        Timber.d("Audio packet received via Ktor: seq=${packet.sequenceNumber}")
+                        audioPlaybackManager.addAudioPacket(packet)
+                    }
+                } else {
+                    audioStreamProtocol.setOnAudioPacketReceived { packet, hostId ->
+                        Timber.d("Audio packet received: seq=${packet.sequenceNumber}")
+                        audioPlaybackManager.addAudioPacket(packet)
+                    }
+                }
+
+                Timber.d("Starting audio playback manager...")
                 // Start audio playback
                 audioPlaybackManager.startPlayback()
 
-                Log.d("JoinViewModel", "Audio playback setup completed for host: $hostAddress:$port")
+                Timber.d("Audio playback setup completed for host: $hostAddress:$port")
 
             } catch (e: Exception) {
-                Log.e("JoinViewModel", "Failed to start audio playback", e)
+                Timber.e(e, "Failed to start audio playback")
                 // Reset state on failure
                 withContext(Dispatchers.Main) {
                     _uiState.value = _uiState.value.copy(isPlayingAudio = false)
@@ -493,18 +521,18 @@ class JoinViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 Log.d("JoinViewModel", "=== TESTING UDP CONNECTIVITY ===")
                 Log.d("JoinViewModel", "Target: $hostAddress:$port")
-                
+
                 val socket = java.net.DatagramSocket()
                 socket.soTimeout = 5000 // 5 second timeout
-                
+
                 val testMessage = "TEST_UDP_CONNECTIVITY".toByteArray()
                 val address = java.net.InetAddress.getByName(hostAddress)
                 val packet = java.net.DatagramPacket(testMessage, testMessage.size, address, port)
-                
+
                 Log.d("JoinViewModel", "Sending test UDP packet...")
                 socket.send(packet)
                 Log.d("JoinViewModel", "Test UDP packet sent successfully")
-                
+
                 socket.close()
                 true
             } catch (e: Exception) {

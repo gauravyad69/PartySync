@@ -2,10 +2,12 @@ package io.github.gauravyad69.partysync.ui.viewmodels
 
 import android.app.Application
 import android.util.Log
+import timber.log.Timber
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import io.github.gauravyad69.partysync.audio.AudioCaptureManager
 import io.github.gauravyad69.partysync.audio.AudioStreamProtocol
+import io.github.gauravyad69.partysync.audio.KtorAudioStreamProtocol
 import io.github.gauravyad69.partysync.audio.AudioStreamingConfig
 import io.github.gauravyad69.partysync.audio.AudioStreamingManager
 import io.github.gauravyad69.partysync.audio.AudioStreamingMode
@@ -52,10 +54,11 @@ class HostViewModel(application: Application) : AndroidViewModel(application) {
     val permissionHandler = PermissionHandler(application)
     private val deviceConfigManager = DeviceConfigManager(application)
     
-    // New audio streaming components
+    // New audio streaming components - using Ktor for improved networking
     private val audioCaptureManager = AudioCaptureManager()
-    private val audioStreamProtocol = AudioStreamProtocol()
-    private val audioStreamingManager = AudioStreamingManager(application, audioStreamProtocol)
+    private val ktorAudioStreamProtocol = KtorAudioStreamProtocol()
+    private val audioStreamProtocol = AudioStreamProtocol() // Legacy fallback
+    private val audioStreamingManager = AudioStreamingManager(application, ktorAudioStreamProtocol, audioStreamProtocol)
     
     // Session management
     private val sessionManager = SessionManager(application)
@@ -168,13 +171,13 @@ class HostViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         
-        // Set up audio stream protocol callbacks
-        audioStreamProtocol.setOnClientConnected { clientId ->
-            Log.d("HostViewModel", "Client connected for audio streaming: $clientId")
+        // Set up Ktor audio stream protocol callbacks
+        ktorAudioStreamProtocol.setOnClientConnected { clientId ->
+            Timber.d("Client connected for audio streaming via Ktor: $clientId")
         }
         
-        audioStreamProtocol.setOnClientDisconnected { clientId ->
-            Log.d("HostViewModel", "Client disconnected from audio streaming: $clientId")
+        ktorAudioStreamProtocol.setOnAudioPacketReceived { audioPacket, clientId ->
+            Timber.d("Audio packet received from client via Ktor: $clientId")
         }
     }
     
@@ -185,10 +188,10 @@ class HostViewModel(application: Application) : AndroidViewModel(application) {
     
     // Update startHosting to prepare device automatically
     fun startHosting() {
-        Log.d("HostViewModel", "startHosting called - hasPermissions: ${_uiState.value.hasPermissions}")
+        Timber.d("startHosting called - hasPermissions: ${_uiState.value.hasPermissions}")
         
         if (!permissionHandler.hasAllPermissions()) {
-            Log.w("HostViewModel", "Cannot start hosting - missing permissions")
+            Timber.w("Cannot start hosting - missing permissions")
             checkPermissions()
             return
         }
@@ -376,22 +379,24 @@ class HostViewModel(application: Application) : AndroidViewModel(application) {
     /**
      * Start capturing and streaming audio based on selected mode
      */
+     * Start audio capture and streaming
+     */
     fun startAudioCapture() {
         // Recheck permissions in real-time
         val hasPermissions = permissionHandler.hasAllPermissions()
         if (!hasPermissions) {
-            Log.w("HostViewModel", "Cannot start audio capture - missing permissions")
+            Timber.w("Cannot start audio capture - missing permissions")
             checkPermissions() // Update UI state
             return
         }
         
         if (!_uiState.value.isHosting) {
-            Log.w("HostViewModel", "Cannot start audio capture - not hosting")
+            Timber.w("Cannot start audio capture - not hosting")
             return
         }
         
         if (_uiState.value.isCapturingAudio) {
-            Log.w("HostViewModel", "Audio capture already active")
+            Timber.w("Audio capture already active")
             return
         }
         
@@ -403,48 +408,52 @@ class HostViewModel(application: Application) : AndroidViewModel(application) {
             roomName = _uiState.value.roomName
         )
         
-        val success = audioStreamingManager.startHostStreaming(config)
-        if (!success) {
-            Log.e("HostViewModel", "Failed to start audio streaming")
-            return
+        viewModelScope.launch {
+            val success = audioStreamingManager.startHostStreaming(config)
+            if (!success) {
+                Timber.e("Failed to start audio streaming")
+                return@launch
+            }
+            
+            // Update state - mode cannot be changed while streaming
+            _uiState.value = _uiState.value.copy(
+                isCapturingAudio = true,
+                canChangeMode = false
+            )
+            
+            // Update session notification
+            sessionManager.updateStreamingState(true)
+            
+            Timber.d("Audio capture and streaming started for mode: $mode")
         }
-        
-        // Update state - mode cannot be changed while streaming
-        _uiState.value = _uiState.value.copy(
-            isCapturingAudio = true,
-            canChangeMode = false
-        )
-        
-        // Update session notification
-        sessionManager.updateStreamingState(true)
-        
-        Log.d("HostViewModel", "Audio capture and streaming started for mode: $mode")
     }
     
     /**
      * Stop audio capture and streaming
      */
     fun stopAudioCapture() {
-        audioStreamingManager.stopStreaming()
-        audioStreamProtocol.stop()
-        
-        // Update state - mode can be changed again
-        _uiState.value = _uiState.value.copy(
-            isCapturingAudio = false,
-            canChangeMode = true,
-            audioLevel = 0f
-        )
-        
-        // Update session notification
-        sessionManager.updateStreamingState(false)
-        
-        Log.d("HostViewModel", "Audio capture and streaming stopped")
+        viewModelScope.launch {
+            audioStreamingManager.stopStreaming()
+            ktorAudioStreamProtocol.stop()
+            
+            // Update state - mode can be changed again
+            _uiState.value = _uiState.value.copy(
+                isCapturingAudio = false,
+                canChangeMode = true,
+                audioLevel = 0f
+            )
+            
+            // Update session notification
+            sessionManager.updateStreamingState(false)
+            
+            Timber.d("Audio capture and streaming stopped")
+        }
     }
     
     /**
-     * Get current audio streaming statistics
+     * Get current audio streaming statistics from Ktor protocol
      */
-    fun getAudioStreamStats() = audioStreamProtocol.getNetworkStats()
+    fun getAudioStreamStats() = ktorAudioStreamProtocol.streamStats
     
     /**
      * Get audio configuration info

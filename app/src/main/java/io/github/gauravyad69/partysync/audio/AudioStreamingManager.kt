@@ -4,6 +4,7 @@ import android.content.Context
 import android.media.projection.MediaProjection
 import android.os.Build
 import android.util.Log
+import timber.log.Timber
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -13,11 +14,12 @@ import kotlinx.coroutines.flow.combine
  * Unified manager that coordinates between different audio streaming modes:
  * - Microphone: Live audio from microphone
  * - System Audio: Stream device's audio output
- * - Custom Player: Synchronized music playback
+ * - Custom Player: Synchronized music playbook
  */
 class AudioStreamingManager(
     private val context: Context,
-    private val externalAudioStreamProtocol: AudioStreamProtocol? = null
+    private val externalKtorStreamProtocol: KtorAudioStreamProtocol? = null,
+    private val externalAudioStreamProtocol: AudioStreamProtocol? = null // Legacy fallback
 ) {
     private val tag = "AudioStreamingManager"
     
@@ -28,8 +30,12 @@ class AudioStreamingManager(
     } else null
     private val customPlayerManager = CustomPlayerManager(context)
     
-    // Network streaming - use external instance if provided, otherwise create new
+    // Network streaming - prefer Ktor, fallback to legacy
+    private val ktorStreamProtocol = externalKtorStreamProtocol ?: KtorAudioStreamProtocol()
     private val audioStreamProtocol = externalAudioStreamProtocol ?: AudioStreamProtocol()
+    
+    // Flag to determine which protocol to use
+    private var useKtorProtocol = true
     
     // State management
     private val _currentMode = MutableStateFlow(AudioStreamingMode.MICROPHONE)
@@ -65,16 +71,91 @@ class AudioStreamingManager(
     }
     
     /**
-     * Set the current streaming mode
+     * Set streaming mode
      */
     fun setStreamingMode(mode: AudioStreamingMode) {
         if (_isStreaming.value) {
-            Log.w(tag, "Cannot change mode while streaming. Stop streaming first.")
+            Timber.w("Cannot change mode while streaming")
             return
         }
+        
         _currentMode.value = mode
-        Log.d(tag, "Changed streaming mode to: ${mode.displayName}")
+        Timber.d("Changed streaming mode to: ${mode.displayName}")
     }
+    
+    /**
+     * Start streaming as host
+     */
+    suspend fun startHostStreaming(config: AudioStreamingConfig, mediaProjection: MediaProjection? = null): Boolean {
+        if (_isStreaming.value) {
+            Timber.w("Already streaming")
+            return true
+        }
+        
+        _streamingConfig.value = config
+        _currentMode.value = config.mode
+        
+        return when (config.mode) {
+            AudioStreamingMode.MICROPHONE -> startMicrophoneStreaming()
+            AudioStreamingMode.SYSTEM_AUDIO -> startSystemAudioStreaming(mediaProjection)
+            AudioStreamingMode.CUSTOM_PLAYER -> startCustomPlayerStreaming()
+        }
+    }
+    
+    /**
+     * Start streaming as client (receive-only)
+     */
+    suspend fun startClientStreaming(config: AudioStreamingConfig): Boolean {
+        if (_isStreaming.value) {
+            Timber.w("Already streaming")
+            return true
+        }
+        
+        _streamingConfig.value = config
+        _currentMode.value = config.mode
+        
+        return when (config.mode) {
+            AudioStreamingMode.MICROPHONE,
+            AudioStreamingMode.SYSTEM_AUDIO -> {
+                // Start as audio stream client (receive audio packets)
+                startAudioStreamClient()
+            }
+            AudioStreamingMode.CUSTOM_PLAYER -> {
+                // Start as sync client (receive play/pause commands)
+                startCustomPlayerClient()
+            }
+        }
+    }
+    
+    /**
+     * Check if currently streaming
+     */
+    fun isStreaming(): Boolean {
+        return _isStreaming.value
+    }
+    
+    /**
+     * Stop all streaming
+     */
+    suspend fun stopStreaming() {
+        Timber.d("Stopping streaming")
+        
+        // Stop all managers
+        microphoneManager.stopCapture()
+        systemAudioManager?.stopCapture()
+        
+        // Stop both protocols
+        if (useKtorProtocol) {
+            ktorStreamProtocol.stop()
+        } else {
+            audioStreamProtocol.stop()
+        }
+        
+        _isStreaming.value = false
+        _connectedClients.value = emptySet()
+        _streamingConfig.value = null
+        
+        Timber.d("Streaming stopped")
     
     /**
      * Start streaming as host
@@ -147,27 +228,41 @@ class AudioStreamingManager(
     
     // Private streaming methods
     
-    private fun startMicrophoneStreaming(): Boolean {
-        Log.d(tag, "Starting microphone streaming")
+    private suspend fun startMicrophoneStreaming(): Boolean {
+        Timber.d("Starting microphone streaming")
         
         if (!microphoneManager.isMicrophoneAvailable()) {
-            Log.e(tag, "Microphone not available")
+            Timber.e("Microphone not available")
             return false
         }
         
         if (!microphoneManager.initialize()) {
-            Log.e(tag, "Failed to initialize microphone")
+            Timber.e("Failed to initialize microphone")
             return false
         }
         
-        if (!audioStreamProtocol.startAsServer(bindAddress = _streamingConfig.value?.hostAddress)) {
-            Log.e(tag, "Failed to start audio stream server")
+        val serverResult = if (useKtorProtocol) {
+            ktorStreamProtocol.startAsServer(bindAddress = _streamingConfig.value?.hostAddress)
+        } else {
+            audioStreamProtocol.startAsServer(bindAddress = _streamingConfig.value?.hostAddress)
+        }
+        
+        if (!serverResult.isSuccess) {
+            Timber.e("Failed to start audio stream server: ${serverResult.exceptionOrNull()}")
             return false
         }
         
         microphoneManager.startCapture { audioData ->
-            Log.v(tag, "Microphone captured ${audioData.size} bytes, broadcasting to clients")
-            audioStreamProtocol.broadcastAudioPacket(audioData)
+            Timber.v("Microphone captured ${audioData.size} bytes, broadcasting to clients")
+            
+            // Use coroutine for async broadcast
+            CoroutineScope(Dispatchers.IO).launch {
+                if (useKtorProtocol) {
+                    ktorStreamProtocol.broadcastAudioPacket(audioData)
+                } else {
+                    audioStreamProtocol.broadcastAudioPacket(audioData)
+                }
+            }
         }
         
         _isStreaming.value = true
@@ -224,44 +319,65 @@ class AudioStreamingManager(
         return true
     }
     
-    private fun startAudioStreamClient(): Boolean {
-        Log.d(tag, "Starting audio stream client")
+    private suspend fun startAudioStreamClient(): Boolean {
+        Timber.d("Starting audio stream client")
         
-        if (!audioStreamProtocol.startAsClient()) {
-            Log.e(tag, "Failed to start audio stream client")
+        val clientResult = if (useKtorProtocol) {
+            ktorStreamProtocol.startAsClient()
+        } else {
+            audioStreamProtocol.startAsClient()
+        }
+        
+        if (!clientResult.isSuccess) {
+            Timber.e("Failed to start audio stream client: ${clientResult.exceptionOrNull()}")
             return false
         }
         
         _isStreaming.value = true
-        Log.d(tag, "Audio stream client started")
+        Timber.d("Audio stream client started")
         return true
     }
     
-    private fun startCustomPlayerClient(): Boolean {
-        Log.d(tag, "Starting custom player client")
+    private suspend fun startCustomPlayerClient(): Boolean {
+        Timber.d("Starting custom player client")
         
         // Client just receives sync commands, no audio streaming needed
         _isStreaming.value = true
-        Log.d(tag, "Custom player client started")
+        Timber.d("Custom player client started")
         return true
     }
     
     // Network callback setup
     
     private fun setupNetworkCallbacks() {
-        // Audio stream protocol callbacks
-        audioStreamProtocol.setOnClientConnected { clientId ->
-            val current = _connectedClients.value.toMutableSet()
-            current.add(clientId)
-            _connectedClients.value = current
-            Log.d(tag, "Client connected: $clientId")
-        }
-        
-        audioStreamProtocol.setOnClientDisconnected { clientId ->
-            val current = _connectedClients.value.toMutableSet()
-            current.remove(clientId)
-            _connectedClients.value = current
-            Log.d(tag, "Client disconnected: $clientId")
+        if (useKtorProtocol) {
+            // Ktor protocol callbacks
+            ktorStreamProtocol.setOnClientConnected { clientId ->
+                val current = _connectedClients.value.toMutableSet()
+                current.add(clientId)
+                _connectedClients.value = current
+                Timber.d("Client connected via Ktor: $clientId")
+            }
+            
+            ktorStreamProtocol.setOnAudioPacketReceived { audioPacket, sourceId ->
+                Timber.v("Audio packet received from $sourceId via Ktor")
+                // Handle audio packet (play it)
+            }
+        } else {
+            // Legacy audio stream protocol callbacks
+            audioStreamProtocol.setOnClientConnected { clientId ->
+                val current = _connectedClients.value.toMutableSet()
+                current.add(clientId)
+                _connectedClients.value = current
+                Timber.d("Client connected: $clientId")
+            }
+            
+            audioStreamProtocol.setOnClientDisconnected { clientId ->
+                val current = _connectedClients.value.toMutableSet()
+                current.remove(clientId)
+                _connectedClients.value = current
+                Timber.d("Client disconnected: $clientId")
+            }
         }
     }
     
@@ -353,6 +469,168 @@ class AudioStreamingManager(
         microphoneManager.release()
         systemAudioManager?.release()
         customPlayerManager.release()
-        audioStreamProtocol.stop()
+        
+        // Stop both protocols
+        if (useKtorProtocol) {
+            ktorStreamProtocol.stop()
+        } else {
+            audioStreamProtocol.stop()
+        }
+    }
+    
+    // Private streaming methods
+    
+    private suspend fun startMicrophoneStreaming(): Boolean {
+        Timber.d("Starting microphone streaming")
+        
+        if (!microphoneManager.isMicrophoneAvailable()) {
+            Timber.e("Microphone not available")
+            return false
+        }
+        
+        if (!microphoneManager.initialize()) {
+            Timber.e("Failed to initialize microphone")
+            return false
+        }
+        
+        val serverResult = if (useKtorProtocol) {
+            ktorStreamProtocol.startAsServer(bindAddress = _streamingConfig.value?.hostAddress)
+        } else {
+            Result.success(audioStreamProtocol.startAsServer(bindAddress = _streamingConfig.value?.hostAddress))
+        }
+        
+        if (!serverResult.isSuccess) {
+            Timber.e("Failed to start audio stream server")
+            return false
+        }
+        
+        microphoneManager.startCapture { audioData ->
+            Timber.v("Microphone captured ${audioData.size} bytes")
+            
+            // Use coroutine for async broadcast
+            CoroutineScope(Dispatchers.IO).launch {
+                if (useKtorProtocol) {
+                    ktorStreamProtocol.broadcastAudioPacket(audioData)
+                } else {
+                    audioStreamProtocol.broadcastAudioPacket(audioData)
+                }
+            }
+        }
+        
+        _isStreaming.value = true
+        return true
+    }
+    
+    private suspend fun startSystemAudioStreaming(mediaProjection: android.media.projection.MediaProjection?): Boolean {
+        Timber.d("Starting system audio streaming")
+        
+        if (systemAudioManager == null) {
+            Timber.e("System audio not supported on this device")
+            return false
+        }
+        
+        if (mediaProjection == null) {
+            Timber.e("MediaProjection required for system audio")
+            return false
+        }
+        
+        if (!systemAudioManager.initialize(mediaProjection)) {
+            Timber.e("Failed to initialize system audio")
+            return false
+        }
+        
+        val serverResult = if (useKtorProtocol) {
+            ktorStreamProtocol.startAsServer(bindAddress = _streamingConfig.value?.hostAddress)
+        } else {
+            Result.success(audioStreamProtocol.startAsServer(bindAddress = _streamingConfig.value?.hostAddress))
+        }
+        
+        if (!serverResult.isSuccess) {
+            Timber.e("Failed to start audio stream server")
+            return false
+        }
+        
+        systemAudioManager.startCapture { audioData ->
+            Timber.v("System audio captured ${audioData.size} bytes")
+            
+            CoroutineScope(Dispatchers.IO).launch {
+                if (useKtorProtocol) {
+                    ktorStreamProtocol.broadcastAudioPacket(audioData)
+                } else {
+                    audioStreamProtocol.broadcastAudioPacket(audioData)
+                }
+            }
+        }
+        
+        _isStreaming.value = true
+        return true
+    }
+    
+    private suspend fun startCustomPlayerStreaming(): Boolean {
+        Timber.d("Starting custom player streaming")
+        setupCustomPlayerNetworkCallbacks()
+        _isStreaming.value = true
+        return true
+    }
+    
+    private suspend fun startAudioStreamClient(): Boolean {
+        Timber.d("Starting audio stream client")
+        
+        val clientResult = if (useKtorProtocol) {
+            ktorStreamProtocol.startAsClient()
+        } else {
+            Result.success(audioStreamProtocol.startAsClient())
+        }
+        
+        if (!clientResult.isSuccess) {
+            Timber.e("Failed to start audio stream client")
+            return false
+        }
+        
+        _isStreaming.value = true
+        return true
+    }
+    
+    private suspend fun startCustomPlayerClient(): Boolean {
+        Timber.d("Starting custom player client")
+        _isStreaming.value = true
+        return true
+    }
+    
+    private fun setupNetworkCallbacks() {
+        if (useKtorProtocol) {
+            // Ktor protocol callbacks
+            ktorStreamProtocol.setOnClientConnected { clientId ->
+                val current = _connectedClients.value.toMutableSet()
+                current.add(clientId)
+                _connectedClients.value = current
+                Timber.d("Client connected via Ktor: $clientId")
+            }
+            
+            ktorStreamProtocol.setOnAudioPacketReceived { audioPacket, sourceId ->
+                Timber.v("Audio packet received from $sourceId via Ktor")
+                // Handle audio packet (play it)
+            }
+        } else {
+            // Legacy audio stream protocol callbacks
+            audioStreamProtocol.setOnClientConnected { clientId ->
+                val current = _connectedClients.value.toMutableSet()
+                current.add(clientId)
+                _connectedClients.value = current
+                Timber.d("Client connected: $clientId")
+            }
+            
+            audioStreamProtocol.setOnClientDisconnected { clientId ->
+                val current = _connectedClients.value.toMutableSet()
+                current.remove(clientId)
+                _connectedClients.value = current
+                Timber.d("Client disconnected: $clientId")
+            }
+        }
+    }
+    
+    private fun setupCustomPlayerNetworkCallbacks() {
+        // Custom player sync callbacks would go here
+        Timber.d("Custom player network callbacks setup")
     }
 }

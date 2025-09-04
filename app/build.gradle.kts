@@ -89,6 +89,20 @@ dependencies {
     implementation("androidx.media3:media3-exoplayer:1.2.1")
     implementation("androidx.media3:media3-ui:1.2.1")
     implementation("androidx.media3:media3-common:1.2.1")
+    
+    // Audio Libraries (RECOMMENDED)
+    implementation("com.google.oboe:oboe:1.8.1") // Low-latency audio
+    // Note: Opus codec removed per user request
+    
+    // Network Libraries (RECOMMENDED)
+    implementation("io.ktor:ktor-client-core:2.3.12")
+    implementation("io.ktor:ktor-client-cio:2.3.12")
+    implementation("io.ktor:ktor-network:2.3.12")
+    
+    // Utility Libraries (RECOMMENDED)
+    implementation("com.jakewharton.timber:timber:5.0.1") // Better logging
+    implementation("io.reactivex.rxjava3:rxandroid:3.0.2") // Stream processing
+    implementation("io.reactivex.rxjava3:rxkotlin:3.0.1")
 
     testImplementation(libs.junit)
     androidTestImplementation(libs.androidx.junit)
