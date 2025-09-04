@@ -20,6 +20,7 @@ import io.github.gauravyad69.partysync.session.SessionManager
 import io.github.gauravyad69.partysync.sync.SyncManager
 import io.github.gauravyad69.partysync.utils.PermissionHandler
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -197,6 +198,9 @@ class JoinViewModel(application: Application) : AndroidViewModel(application) {
                     return@launch
                 }
 
+                // Give a small delay to ensure the client is fully ready
+                delay(500)
+
                 Timber.d("Registering with server...")
                 // Register with the server
                 val registerResult = if (useKtorProtocol) {
@@ -207,6 +211,8 @@ class JoinViewModel(application: Application) : AndroidViewModel(application) {
 
                 if (registerResult == false) {
                     Timber.e("Failed to register with server")
+                } else {
+                    Timber.d("Registration attempt completed: $registerResult")
                 }
 
                 Timber.d("Setting up packet reception callback (again for safety)...")

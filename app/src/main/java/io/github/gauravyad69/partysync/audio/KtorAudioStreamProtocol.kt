@@ -70,10 +70,11 @@ class KtorAudioStreamProtocol {
                 // Clean up previous server
                 cleanup()
 
-                // Create server socket with Ktor
+                // Create server socket with Ktor - force IPv4 for WiFi Direct compatibility
                 val socketAddress = if (bindAddress != null) {
                     InetSocketAddress(bindAddress, port)
                 } else {
+                    // Force IPv4 binding for better WiFi Direct compatibility
                     InetSocketAddress("0.0.0.0", port)
                 }
 
@@ -81,7 +82,9 @@ class KtorAudioStreamProtocol {
                 serverSocket = aSocket(selectorManager).udp().bind(socketAddress)
 
                 isRunning = true
-                Timber.d("Ktor server socket created successfully: ${serverSocket?.localAddress}")
+                Timber.d("Ktor server socket created successfully")
+                Timber.d("Server bound to: ${serverSocket?.localAddress}")
+                Timber.d("Server socket details: ${socketAddress}")
 
                 // Start server receive loop
                 protocolScope.launch {
@@ -143,11 +146,12 @@ class KtorAudioStreamProtocol {
         try {
             while (isRunning && serverSocket != null) {
                 try {
+                    Timber.v("Server waiting for incoming packets...")
                     val datagram = serverSocket!!.incoming.receive()
                     val packet = datagram.packet
                     val address = datagram.address as InetSocketAddress
 
-                    Timber.v("Server received packet from ${address.hostname}:${address.port} (${packet.remaining} bytes)")
+                    Timber.d("🔵 SERVER RECEIVED PACKET from ${address.hostname}:${address.port} (${packet.remaining} bytes)")
 
                     val clientKey = "${address.hostname}:${address.port}"
 
@@ -156,7 +160,9 @@ class KtorAudioStreamProtocol {
                         clientAddresses[clientKey] = address
                         _connectedClients.value = clientAddresses.keys.toSet()
                         onClientConnected?.invoke(clientKey)
-                        Timber.d("New client connected via Ktor: $clientKey")
+                        Timber.d("🎉 NEW CLIENT REGISTERED via Ktor: $clientKey (Total clients: ${clientAddresses.size})")
+                    } else {
+                        Timber.v("Packet from known client: $clientKey")
                     }
 
                     // Parse audio packet
@@ -261,7 +267,13 @@ class KtorAudioStreamProtocol {
                 )
 
                 val packetBytes = audioPacket.toBytes()
-                Timber.v("Broadcasting packet seq ${audioPacket.sequenceNumber} to ${clientAddresses.size} clients")
+                Timber.v("🔊 Broadcasting packet seq ${audioPacket.sequenceNumber} to ${clientAddresses.size} clients")
+                
+                if (clientAddresses.isEmpty()) {
+                    if (sequenceCounter.get() % 100 == 1) {
+                        Timber.w("⚠️ NO CLIENTS REGISTERED - Broadcasting to empty list")
+                    }
+                }
 
                 // Send to all registered clients
                 clientAddresses.values.forEach { clientAddress ->
@@ -303,7 +315,8 @@ class KtorAudioStreamProtocol {
                     return@withContext false
                 }
 
-                Timber.d("Registering with Ktor server: $serverAddress:$serverPort")
+                Timber.d("🚀 REGISTERING WITH KTOR SERVER: $serverAddress:$serverPort")
+                Timber.d("Client socket local address: ${clientSocket?.localAddress}")
 
                 // Create registration packet
                 val registrationData = "REGISTER_CLIENT".toByteArray()
@@ -319,7 +332,7 @@ class KtorAudioStreamProtocol {
                 )
 
                 clientSocket!!.send(datagram)
-                Timber.d("Registration packet sent to server via Ktor")
+                Timber.d("📤 REGISTRATION PACKET SENT to $serverAddress:$serverPort (seq: ${registrationPacket.sequenceNumber})")
 
                 true
             } catch (e: Exception) {
