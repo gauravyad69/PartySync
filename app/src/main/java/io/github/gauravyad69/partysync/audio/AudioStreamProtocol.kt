@@ -8,6 +8,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.net.DatagramPacket
 import java.net.DatagramSocket
@@ -43,7 +44,7 @@ class AudioStreamProtocol {
     private var serverSocket: DatagramSocket? = null
     private var multicastSocket: MulticastSocket? = null
     private var isRunning = false
-    private val protocolScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private var protocolScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
     // Stream management
     private val sequenceCounter = AtomicInteger(0)
@@ -71,38 +72,97 @@ class AudioStreamProtocol {
             return true
         }
 
+        // Recreate protocolScope if it was canceled
+        if (!protocolScope.isActive) {
+            Log.i(tag, "Recreating canceled protocolScope")
+            protocolScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+        }
+
         return try {
-            // Create UDP server socket (force IPv4)
+            // Create UDP server socket (try IPv6 first, fallback to IPv4)
             val socketAddress = if (bindAddress != null) {
                 Log.d(tag, "Binding server socket to specific address: $bindAddress:$port")
                 InetSocketAddress(bindAddress, port)
             } else {
-                Log.d(tag, "Binding server socket to IPv4 0.0.0.0:$port")
-                // Force IPv4 using Inet4Address
-                val ipv4Any = java.net.Inet4Address.getByAddress(byteArrayOf(0, 0, 0, 0))
-                InetSocketAddress(ipv4Any, port)
+                Log.d(tag, "Attempting to bind server socket to IPv6 [::]:$port")
+                try {
+                    // Try IPv6 first
+                    val ipv6Any = java.net.Inet6Address.getByAddress(ByteArray(16))
+                    InetSocketAddress(ipv6Any, port)
+                } catch (e: Exception) {
+                    Log.w(tag, "IPv6 binding failed, falling back to IPv4", e)
+                    // Fallback to IPv4
+                    val ipv4Any = java.net.Inet4Address.getByAddress(byteArrayOf(0, 0, 0, 0))
+                    InetSocketAddress(ipv4Any, port)
+                }
             }
-            
+
+            Log.d(tag, "Attempting to create server socket with address: $socketAddress")
             serverSocket = DatagramSocket(socketAddress)
             serverSocket?.soTimeout = 1000 // 1 second timeout for receive
 
+            Log.d(tag, "Server socket created successfully: ${serverSocket?.localSocketAddress}")
+
             // Create multicast socket for discovery
-            multicastSocket = MulticastSocket(port + 1)
-            val group = InetAddress.getByName(MULTICAST_ADDRESS)
-            multicastSocket?.joinGroup(group)
+            try {
+                multicastSocket = MulticastSocket(port + 1)
+                val group = InetAddress.getByName(MULTICAST_ADDRESS)
+                multicastSocket?.joinGroup(group)
+                Log.d(tag, "Multicast socket created successfully")
+            } catch (e: Exception) {
+                Log.w(tag, "Failed to create multicast socket (non-critical)", e)
+                // Continue without multicast - it's not critical for basic functionality
+            }
 
             isRunning = true
 
             // Start server receive loop
             Log.d(tag, "About to start server receive loop...")
-            protocolScope.launch { 
+            Log.d(tag, "ProtocolScope active: ${protocolScope.isActive}")
+            Log.d(tag, "IsRunning flag: $isRunning")
+
+            // Try both coroutine and thread approaches
+            val job = protocolScope.launch {
                 Log.d(tag, "Server receive loop coroutine started")
                 try {
-                    serverReceiveLoop() 
+                    serverReceiveLoop()
                 } catch (e: Exception) {
                     Log.e(tag, "Server receive loop crashed", e)
                 }
+                Log.d(tag, "Server receive loop coroutine ended")
             }
+
+            Log.d(tag, "Server receive loop job created: ${job.isActive}")
+
+            // Also try a backup Thread approach in case coroutines are failing
+            Thread {
+                Log.d(tag, "THREAD: Server receive loop thread started")
+                try {
+                    val buffer = ByteArray(AudioPacket.MAX_PACKET_SIZE)
+                    var attempts = 0
+                    while (isRunning && attempts < 3) {
+                        attempts++
+                        try {
+                            Log.d(tag, "THREAD: Attempt $attempts - waiting for packet...")
+                            val datagramPacket = DatagramPacket(buffer, buffer.size)
+                            serverSocket?.receive(datagramPacket)
+                            Log.d(tag, "THREAD: Received packet!")
+                            break
+                        } catch (e: java.net.SocketTimeoutException) {
+                            Log.d(tag, "THREAD: Socket timeout (attempt $attempts)")
+                        } catch (e: Exception) {
+                            Log.e(tag, "THREAD: Error receiving packet", e)
+                        }
+                    }
+                } catch (e: Exception) {
+                    Log.e(tag, "THREAD: Server receive loop crashed", e)
+                }
+                Log.d(tag, "THREAD: Server receive loop thread ended")
+            }.start()
+
+            // Give the coroutine a moment to start
+            Thread.sleep(10)
+            Log.d(tag, "After sleep - job status: ${job.isActive}, completed: ${job.isCompleted}")
 
             // Start cleanup task
             protocolScope.launch { cleanupTask() }
@@ -126,11 +186,21 @@ class AudioStreamProtocol {
         }
 
         return try {
-            // Create client socket bound to IPv4 explicitly
-            // Use Inet4Address to force IPv4 binding
-            val loopback = java.net.Inet4Address.getLoopbackAddress()
-            val anyLocal = java.net.Inet4Address.getByAddress(byteArrayOf(0, 0, 0, 0))
-            serverSocket = DatagramSocket(InetSocketAddress(anyLocal, 0))
+            // Create client socket (try IPv6 first, fallback to IPv4)
+            Log.d(tag, "Attempting to create client socket...")
+            try {
+                // Try IPv6 first (matching what was happening naturally)
+                val ipv6Any = java.net.Inet6Address.getByAddress(ByteArray(16))
+                serverSocket = DatagramSocket(InetSocketAddress(ipv6Any, 0))
+                Log.d(tag, "IPv6 client socket created successfully")
+            } catch (e: Exception) {
+                Log.w(tag, "IPv6 client socket failed, falling back to IPv4", e)
+                // Fallback to IPv4
+                val ipv4Any = java.net.Inet4Address.getByAddress(byteArrayOf(0, 0, 0, 0))
+                serverSocket = DatagramSocket(InetSocketAddress(ipv4Any, 0))
+                Log.d(tag, "IPv4 client socket created successfully")
+            }
+
             serverSocket?.soTimeout = 1000
 
             isRunning = true
@@ -155,9 +225,12 @@ class AudioStreamProtocol {
         Log.d(tag, "Client socket bound to: ${serverSocket?.localSocketAddress}")
         Log.d(tag, "Is client socket bound: ${serverSocket?.isBound}")
         Log.d(tag, "Is client socket closed: ${serverSocket?.isClosed}")
-        
+
         if (!isRunning || serverSocket == null) {
-            Log.w(tag, "Cannot register - client not running (isRunning=$isRunning, socket=$serverSocket)")
+            Log.w(
+                tag,
+                "Cannot register - client not running (isRunning=$isRunning, socket=$serverSocket)"
+            )
             return
         }
 
@@ -167,6 +240,30 @@ class AudioStreamProtocol {
         }
 
         try {
+            // Convert IPv4 address to IPv6-mapped format if needed
+            val targetAddress = if (serverAddress.address is java.net.Inet4Address) {
+                val ipv4 = serverAddress.address as java.net.Inet4Address
+                val ipv4Bytes = ipv4.address
+
+                // Create IPv4-mapped IPv6 address: ::ffff:x.x.x.x
+                val ipv6Bytes = ByteArray(16)
+                ipv6Bytes[10] = 0xFF.toByte()
+                ipv6Bytes[11] = 0xFF.toByte()
+                System.arraycopy(ipv4Bytes, 0, ipv6Bytes, 12, 4)
+
+                val ipv6Address = java.net.Inet6Address.getByAddress(null, ipv6Bytes, null)
+                val mappedAddress = InetSocketAddress(ipv6Address, serverAddress.port)
+
+                Log.d(tag, "Converted IPv4 ${serverAddress.address} to IPv6-mapped")
+                Log.d(tag, "  Original: ${serverAddress.address}")
+                Log.d(tag, "  Mapped: ${ipv6Address}")
+                Log.d(tag, "  Target address: $mappedAddress")
+                mappedAddress
+            } else {
+                Log.d(tag, "Server address is already IPv6: $serverAddress")
+                serverAddress
+            }
+
             // Send a small registration packet to the server
             val registrationData = ByteArray(4) // Empty registration packet
             val packet = AudioPacket(
@@ -182,16 +279,16 @@ class AudioStreamProtocol {
             }
 
             Log.d(tag, "Registration packet created (${packetBytes.size} bytes)")
-            
+
             val datagramPacket = DatagramPacket(
                 packetBytes,
                 packetBytes.size,
-                serverAddress.address,
-                serverAddress.port
+                targetAddress.address,
+                targetAddress.port
             )
 
             serverSocket?.send(datagramPacket)
-            Log.d(tag, "Registration packet sent to ${serverAddress.address}:${serverAddress.port}")
+            Log.d(tag, "Registration packet sent to ${targetAddress.address}:${targetAddress.port}")
             Log.d(tag, "Registration complete - client should now be registered")
         } catch (e: Exception) {
             Log.e(tag, "Failed to register with server", e)
@@ -216,7 +313,7 @@ class AudioStreamProtocol {
 
         val packetBytes = packet.toBytes()
         val clients = clientAddresses.values.toList()
-        
+
         if (clients.isEmpty()) {
             // Only log occasionally to avoid spam
             if (sequenceCounter.get() % 100 == 1) {
@@ -291,11 +388,15 @@ class AudioStreamProtocol {
      * Server receive loop - handles incoming packets from clients
      */
     private suspend fun serverReceiveLoop() {
+        println("IMMEDIATE: serverReceiveLoop function entered")
+        android.util.Log.e("AudioStreamProtocol", "IMMEDIATE: serverReceiveLoop function entered")
+
         Log.d(tag, "Server receive loop started")
         Log.d(tag, "Server socket bound to: ${serverSocket?.localSocketAddress}")
         Log.d(tag, "Is server socket bound: ${serverSocket?.isBound}")
         Log.d(tag, "Is server socket closed: ${serverSocket?.isClosed}")
-        
+        Log.d(tag, "Current thread: ${Thread.currentThread().name}")
+
         val buffer = ByteArray(AudioPacket.MAX_PACKET_SIZE)
 
         while (isRunning) {
@@ -323,7 +424,10 @@ class AudioStreamProtocol {
                 val audioPacket = AudioPacket.fromBytes(packetData)
 
                 if (audioPacket != null && audioPacket.isValid()) {
-                    Log.d(tag, "Valid audio packet from $clientKey, seq: ${audioPacket.sequenceNumber}")
+                    Log.d(
+                        tag,
+                        "Valid audio packet from $clientKey, seq: ${audioPacket.sequenceNumber}"
+                    )
                     onAudioPacketReceived?.invoke(audioPacket, clientKey)
 
                     // Update client stats
@@ -361,13 +465,19 @@ class AudioStreamProtocol {
                 val serverAddress = datagramPacket.socketAddress as InetSocketAddress
                 val serverKey = "${serverAddress.address.hostAddress}:${serverAddress.port}"
 
-                Log.d(tag, "Client received packet from $serverKey (${datagramPacket.length} bytes)")
+                Log.d(
+                    tag,
+                    "Client received packet from $serverKey (${datagramPacket.length} bytes)"
+                )
 
                 val packetData = buffer.copyOf(datagramPacket.length)
                 val audioPacket = AudioPacket.fromBytes(packetData)
 
                 if (audioPacket != null && audioPacket.isValid()) {
-                    Log.d(tag, "Client received valid audio packet, seq: ${audioPacket.sequenceNumber}")
+                    Log.d(
+                        tag,
+                        "Client received valid audio packet, seq: ${audioPacket.sequenceNumber}"
+                    )
                     onAudioPacketReceived?.invoke(audioPacket, serverKey)
 
                     _streamStats.value = _streamStats.value.copy(
@@ -478,7 +588,12 @@ class AudioStreamProtocol {
         multicastSocket = null
         clientAddresses.clear()
         packetStats.clear()
-        protocolScope.cancel()
+        
+        // Only cancel scope if it's active to avoid exceptions
+        if (protocolScope.isActive) {
+            Log.d(tag, "Canceling active protocolScope during cleanup")
+            protocolScope.cancel()
+        }
 
         _connectedClients.value = emptySet()
         _streamStats.value = AudioPacketStats()
