@@ -205,7 +205,7 @@ class JoinViewModel(application: Application) : AndroidViewModel(application) {
                     audioStreamProtocol.registerWithServer(hostAudioAddress!!)
                 }
 
-                if (!registerResult) {
+                if (registerResult == false) {
                     Timber.e("Failed to register with server")
                 }
 

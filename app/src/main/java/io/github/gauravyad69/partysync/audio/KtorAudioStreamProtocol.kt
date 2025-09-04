@@ -1,11 +1,21 @@
 package io.github.gauravyad69.partysync.audio
 
-import io.ktor.network.sockets.*
-import io.ktor.network.selector.*
-import io.ktor.utils.io.core.*
-import kotlinx.coroutines.*
+import io.ktor.network.selector.SelectorManager
+import io.ktor.network.sockets.BoundDatagramSocket
+import io.ktor.network.sockets.Datagram
+import io.ktor.network.sockets.SocketAddress
+import io.ktor.network.sockets.aSocket
+import io.ktor.utils.io.core.ByteReadPacket
+import io.ktor.utils.io.core.readBytes
+import io.ktor.utils.io.core.toByteArray
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import timber.log.Timber
 import java.net.InetSocketAddress
 import java.util.concurrent.ConcurrentHashMap
@@ -25,20 +35,20 @@ class KtorAudioStreamProtocol {
     private var serverSocket: BoundDatagramSocket? = null
     private var clientSocket: BoundDatagramSocket? = null
     private val selectorManager = SelectorManager()
-    
+
     // Protocol state
     private val protocolScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val sequenceCounter = AtomicInteger(1)
     private var isRunning = false
-    
+
     // Client management
     private val clientAddresses = ConcurrentHashMap<String, InetSocketAddress>()
     private val packetStats = ConcurrentHashMap<String, AudioPacketStats>()
-    
+
     // State flows
     private val _connectedClients = MutableStateFlow<Set<String>>(emptySet())
     val connectedClients: StateFlow<Set<String>> = _connectedClients
-    
+
     private val _streamStats = MutableStateFlow(AudioPacketStats())
     val streamStats: StateFlow<AudioPacketStats> = _streamStats
 
@@ -49,36 +59,41 @@ class KtorAudioStreamProtocol {
     /**
      * Start as UDP server for audio streaming
      */
-    suspend fun startAsServer(port: Int = DEFAULT_AUDIO_PORT, bindAddress: String? = null): Result<String> {
+    suspend fun startAsServer(
+        port: Int = DEFAULT_AUDIO_PORT,
+        bindAddress: String? = null
+    ): Result<String> {
         return withContext(Dispatchers.IO) {
             try {
                 Timber.d("=== STARTING KTOR SERVER ===")
                 Timber.d("Port: $port, Bind address: $bindAddress")
-                
+
                 // Clean up previous server
                 cleanup()
-                
+
                 // Create server socket with Ktor
-                val socketAddress = bindAddress?.let { 
-                    InetSocketAddress(it, port) 
-                } ?: InetSocketAddress("0.0.0.0", port) // IPv4 for WiFi Direct compatibility
-                
+                val socketAddress = if (bindAddress != null) {
+                    InetSocketAddress(bindAddress, port)
+                } else {
+                    InetSocketAddress("0.0.0.0", port)
+                }
+
                 Timber.d("Binding to address: $socketAddress")
-                serverSocket = aSocket(selectorManager).udp().bind(socketAddress)
-                
+                serverSocket = aSocket(selectorManager).udp().bind(socketAddress as SocketAddress)
+
                 isRunning = true
                 Timber.d("Ktor server socket created successfully: ${serverSocket?.localAddress}")
-                
+
                 // Start server receive loop
                 protocolScope.launch {
                     serverReceiveLoop()
                 }
-                
+
                 // Start cleanup task
                 protocolScope.launch {
                     cleanupTask()
                 }
-                
+
                 Result.success(getServerAddress())
             } catch (e: Exception) {
                 Timber.e(e, "Failed to start Ktor server")
@@ -95,22 +110,22 @@ class KtorAudioStreamProtocol {
         return withContext(Dispatchers.IO) {
             try {
                 Timber.d("=== STARTING KTOR CLIENT ===")
-                
+
                 // Clean up previous client
                 cleanup()
-                
+
                 // Create client socket (bind to receive from any address)
                 val socket = aSocket(selectorManager).udp().bind()
                 clientSocket = socket
-                
+
                 isRunning = true
                 Timber.d("Ktor client socket created successfully: ${socket.localAddress}")
-                
+
                 // Start client receive loop
                 protocolScope.launch {
                     clientReceiveLoop()
                 }
-                
+
                 Result.success(true)
             } catch (e: Exception) {
                 Timber.e(e, "Failed to start Ktor client")
@@ -125,18 +140,18 @@ class KtorAudioStreamProtocol {
      */
     private suspend fun serverReceiveLoop() {
         Timber.d("=== KTOR SERVER RECEIVE LOOP STARTED ===")
-        
+
         try {
             while (isRunning && serverSocket != null) {
                 try {
                     val datagram = serverSocket!!.incoming.receive()
                     val packet = datagram.packet
                     val address = datagram.address as InetSocketAddress
-                    
-                    Timber.v("Server received packet from ${address.hostString}:${address.port} (${packet.remaining()} bytes)")
-                    
+
+                    Timber.v("Server received packet from ${address.hostString}:${address.port} (${packet.remaining} bytes)")
+
                     val clientKey = "${address.hostString}:${address.port}"
-                    
+
                     // Register new client
                     if (!clientAddresses.containsKey(clientKey)) {
                         clientAddresses[clientKey] = address
@@ -144,16 +159,16 @@ class KtorAudioStreamProtocol {
                         onClientConnected?.invoke(clientKey)
                         Timber.d("New client connected via Ktor: $clientKey")
                     }
-                    
+
                     // Parse audio packet
                     val packetBytes = packet.readBytes()
                     val audioPacket = AudioPacket.fromBytes(packetBytes)
                     packet.close()
-                    
+
                     if (audioPacket != null && audioPacket.isValid()) {
                         Timber.d("Valid audio packet from $clientKey, seq: ${audioPacket.sequenceNumber}")
                         onAudioPacketReceived?.invoke(audioPacket, clientKey)
-                        
+
                         // Update stats
                         val stats = packetStats[clientKey] ?: AudioPacketStats()
                         packetStats[clientKey] = stats.copy(
@@ -164,7 +179,7 @@ class KtorAudioStreamProtocol {
                     } else {
                         Timber.w("Invalid audio packet from $clientKey")
                     }
-                    
+
                 } catch (e: Exception) {
                     if (isRunning) {
                         Timber.e(e, "Error in server receive loop")
@@ -174,34 +189,37 @@ class KtorAudioStreamProtocol {
         } catch (e: Exception) {
             Timber.e(e, "Server receive loop crashed")
         }
-        
+
         Timber.d("=== KTOR SERVER RECEIVE LOOP ENDED ===")
     }
 
     /**
-     * Client receive loop using Ktor  
+     * Client receive loop using Ktor
      */
     private suspend fun clientReceiveLoop() {
         Timber.d("=== KTOR CLIENT RECEIVE LOOP STARTED ===")
-        
+
         try {
             while (isRunning && clientSocket != null) {
                 try {
                     val datagram = clientSocket!!.incoming.receive()
                     val packet = datagram.packet
                     val address = datagram.address as InetSocketAddress
-                    
-                    Timber.v("Client received packet from ${address.hostString}:${address.port} (${packet.remaining()} bytes)")
-                    
+
+                    Timber.v("Client received packet from ${address.hostString}:${address.port} (${packet.remaining} bytes)")
+
                     // Parse audio packet
                     val packetBytes = packet.readBytes()
                     val audioPacket = AudioPacket.fromBytes(packetBytes)
                     packet.close()
-                    
+
                     if (audioPacket != null && audioPacket.isValid()) {
                         Timber.d("Valid audio packet received, seq: ${audioPacket.sequenceNumber}")
-                        onAudioPacketReceived?.invoke(audioPacket, "${address.hostString}:${address.port}")
-                        
+                        onAudioPacketReceived?.invoke(
+                            audioPacket,
+                            "${address.hostString}:${address.port}"
+                        )
+
                         _streamStats.value = _streamStats.value.copy(
                             totalPacketsReceived = _streamStats.value.totalPacketsReceived + 1,
                             lastSequenceNumber = audioPacket.sequenceNumber,
@@ -210,7 +228,7 @@ class KtorAudioStreamProtocol {
                     } else {
                         Timber.w("Invalid audio packet received from server")
                     }
-                    
+
                 } catch (e: Exception) {
                     if (isRunning) {
                         Timber.e(e, "Error in client receive loop")
@@ -220,7 +238,7 @@ class KtorAudioStreamProtocol {
         } catch (e: Exception) {
             Timber.e(e, "Client receive loop crashed")
         }
-        
+
         Timber.d("=== KTOR CLIENT RECEIVE LOOP ENDED ===")
     }
 
@@ -236,16 +254,16 @@ class KtorAudioStreamProtocol {
                     }
                     return@withContext false
                 }
-                
+
                 val audioPacket = AudioPacket(
                     sequenceNumber = sequenceCounter.incrementAndGet(),
                     timestamp = System.currentTimeMillis(),
                     audioData = audioData
                 )
-                
+
                 val packetBytes = audioPacket.toBytes()
                 Timber.v("Broadcasting packet seq ${audioPacket.sequenceNumber} to ${clientAddresses.size} clients")
-                
+
                 // Send to all registered clients
                 clientAddresses.values.forEach { clientAddress ->
                     try {
@@ -259,11 +277,11 @@ class KtorAudioStreamProtocol {
                         Timber.e(e, "Failed to send packet to client: $clientAddress")
                     }
                 }
-                
+
                 if (clientAddresses.isEmpty() && sequenceCounter.get() % 100 == 1) {
                     Timber.w("No clients registered for broadcast")
                 }
-                
+
                 true
             } catch (e: Exception) {
                 Timber.e(e, "Failed to broadcast audio packet")
@@ -273,18 +291,21 @@ class KtorAudioStreamProtocol {
     }
 
     /**
-     * Register with server (client mode)  
+     * Register with server (client mode)
      */
-    suspend fun registerWithServer(serverAddress: String, serverPort: Int = DEFAULT_AUDIO_PORT): Boolean {
+    suspend fun registerWithServer(
+        serverAddress: String,
+        serverPort: Int = DEFAULT_AUDIO_PORT
+    ): Boolean {
         return withContext(Dispatchers.IO) {
             try {
                 if (!isRunning || clientSocket == null) {
                     Timber.w("Client not running for registration")
                     return@withContext false
                 }
-                
+
                 Timber.d("Registering with Ktor server: $serverAddress:$serverPort")
-                
+
                 // Create registration packet
                 val registrationData = "REGISTER_CLIENT".toByteArray()
                 val registrationPacket = AudioPacket(
@@ -292,15 +313,15 @@ class KtorAudioStreamProtocol {
                     timestamp = System.currentTimeMillis(),
                     audioData = registrationData
                 )
-                
+
                 val datagram = Datagram(
                     packet = ByteReadPacket(registrationPacket.toBytes()),
                     address = InetSocketAddress(serverAddress, serverPort) as SocketAddress
                 )
-                
+
                 clientSocket!!.send(datagram)
                 Timber.d("Registration packet sent to server via Ktor")
-                
+
                 true
             } catch (e: Exception) {
                 Timber.e(e, "Failed to register with Ktor server")
@@ -315,22 +336,22 @@ class KtorAudioStreamProtocol {
     private suspend fun cleanupTask() {
         while (isRunning) {
             delay(CLEANUP_INTERVAL_MS)
-            
+
             val currentTime = System.currentTimeMillis()
             val inactiveClients = mutableListOf<String>()
-            
+
             packetStats.entries.forEach { (clientKey, stats) ->
                 if (currentTime - stats.lastTimestamp > 60000) { // 1 minute timeout
                     inactiveClients.add(clientKey)
                 }
             }
-            
+
             inactiveClients.forEach { clientKey ->
                 clientAddresses.remove(clientKey)
                 packetStats.remove(clientKey)
                 Timber.d("Removed inactive client: $clientKey")
             }
-            
+
             if (inactiveClients.isNotEmpty()) {
                 _connectedClients.value = clientAddresses.keys.toSet()
             }
@@ -350,14 +371,14 @@ class KtorAudioStreamProtocol {
      */
     private suspend fun cleanup() {
         isRunning = false
-        
+
         try {
             serverSocket?.close()
             clientSocket?.close()
         } catch (e: Exception) {
             Timber.e(e, "Error closing sockets")
         }
-        
+
         serverSocket = null
         clientSocket = null
         clientAddresses.clear()
@@ -365,7 +386,7 @@ class KtorAudioStreamProtocol {
         sequenceCounter.set(1)
         _connectedClients.value = emptySet()
         _streamStats.value = AudioPacketStats()
-        
+
         Timber.d("Ktor protocol cleanup complete")
     }
 

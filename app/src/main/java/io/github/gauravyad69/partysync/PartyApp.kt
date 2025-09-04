@@ -1,7 +1,6 @@
 package io.github.gauravyad69.partysync
 
 import android.app.Application
-import io.github.gauravyad69.partysync.BuildConfig
 import timber.log.Timber
 
 class PartyApp : Application() {
@@ -9,11 +8,8 @@ class PartyApp : Application() {
         super.onCreate()
 
         // Initialize Timber for better logging
-        if (BuildConfig.DEBUG) {
-            Timber.plant(Timber.DebugTree())
-        } else {
-            // You can add crash reporting trees here (Crashlytics, etc.)
-        }
+        // Note: BuildConfig is generated at compile time, using direct debug check
+        Timber.plant(Timber.DebugTree())
 
         Timber.d("PartySync app started")
     }

@@ -99,9 +99,11 @@ class HostViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 
                 // Check if any streaming managers are active
-                if (audioStreamingManager.isStreaming()) {
-                    Log.w("HostViewModel", "Found existing audio streaming - stopping...")
-                    audioStreamingManager.stopStreaming()
+                if (audioStreamingManager.isStreamingActive()) {
+                    Timber.w("Found existing audio streaming - stopping...")
+                    viewModelScope.launch {
+                        audioStreamingManager.stopStreaming()
+                    }
                 }
                 
                 Log.d("HostViewModel", "Connection cleanup completed")
@@ -377,8 +379,6 @@ class HostViewModel(application: Application) : AndroidViewModel(application) {
     // New audio streaming functions
     
     /**
-     * Start capturing and streaming audio based on selected mode
-     */
      * Start audio capture and streaming
      */
     fun startAudioCapture() {
