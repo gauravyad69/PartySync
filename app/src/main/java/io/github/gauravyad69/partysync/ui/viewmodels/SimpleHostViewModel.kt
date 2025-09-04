@@ -1,6 +1,7 @@
 package io.github.gauravyad69.partysync.ui.viewmodels
 
 import android.app.Application
+import android.os.Build
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import io.github.gauravyad69.partysync.audio.AudioStreamingManager
@@ -172,8 +173,13 @@ class SimpleHostViewModel(application: Application) : AndroidViewModel(applicati
                     
                     // Provide specific guidance for common hotspot failures
                     val userFriendlyError = when {
-                        error.contains("ERROR_TETHERING_DISALLOWED") || error.contains("disconnect from WiFi") -> 
-                            "Cannot start hotspot while connected to WiFi. Please disconnect from your current WiFi network and try again."
+                        error.contains("ERROR_TETHERING_DISALLOWED") -> {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                "Hotspot not allowed. Check device settings, location services, or carrier restrictions."
+                            } else {
+                                "Cannot start hotspot. Try disconnecting from WiFi first (older device)."
+                            }
+                        }
                         error.contains("ERROR_INCOMPATIBLE_MODE") -> 
                             "WiFi is in an incompatible mode. Try turning WiFi off and on again."
                         error.contains("ERROR_NO_CHANNEL") -> 
@@ -296,20 +302,20 @@ class SimpleHostViewModel(application: Application) : AndroidViewModel(applicati
         viewModelScope.launch {
             try {
                 _uiState.value = _uiState.value.copy(
-                    wifiStateMessage = "Disconnecting from WiFi..."
+                    wifiStateMessage = "Resetting WiFi state..."
                 )
                 
                 val result = hotspotManager.prepareForHosting()
                 if (result.isSuccess) {
                     _uiState.value = _uiState.value.copy(
-                        wifiStateMessage = "Ready to start hotspot",
+                        wifiStateMessage = "WiFi reset complete - ready to start hotspot",
                         errorMessage = null
                     )
-                    // Refresh readiness after disconnecting
+                    // Refresh readiness after resetting
                     checkHotspotReadiness()
                 } else {
                     _uiState.value = _uiState.value.copy(
-                        errorMessage = "Failed to disconnect: ${result.exceptionOrNull()?.message}"
+                        errorMessage = "Failed to reset WiFi: ${result.exceptionOrNull()?.message}"
                     )
                 }
             } catch (e: Exception) {
