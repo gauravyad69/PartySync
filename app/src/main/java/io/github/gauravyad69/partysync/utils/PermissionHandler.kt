@@ -54,8 +54,54 @@ class PermissionHandler(private val context: Context) {
             permissions.add(Manifest.permission.NEARBY_WIFI_DEVICES)
         }
         
+        // Notification permissions for Android 13+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            permissions.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        
         Log.d(TAG, "Required permissions for Android ${Build.VERSION.SDK_INT}: $permissions")
         return permissions.toTypedArray()
+    }
+    
+    /**
+     * Get additional permissions needed for hotspot functionality
+     * These may require special user action beyond normal permission grants
+     */
+    fun getHotspotSpecialPermissions(): List<String> {
+        val specialPermissions = mutableListOf<String>()
+        
+        // WRITE_SETTINGS permission for WiFi state changes on Android 6+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            if (!android.provider.Settings.System.canWrite(context)) {
+                specialPermissions.add("WRITE_SETTINGS - Required to modify WiFi state")
+            }
+        }
+        
+        return specialPermissions
+    }
+    
+    /**
+     * Check if hotspot-specific permissions are available
+     */
+    fun hasHotspotPermissions(): Boolean {
+        val basicPermissions = hasAllPermissions()
+        val specialPermissions = getHotspotSpecialPermissions().isEmpty()
+        
+        Log.d(TAG, "Hotspot permissions - Basic: $basicPermissions, Special: $specialPermissions")
+        return basicPermissions && specialPermissions
+    }
+    
+    /**
+     * Request WRITE_SETTINGS permission for hotspot functionality
+     */
+    fun requestWriteSettingsPermission(context: android.app.Activity) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            if (!android.provider.Settings.System.canWrite(context)) {
+                val intent = android.content.Intent(android.provider.Settings.ACTION_MANAGE_WRITE_SETTINGS)
+                intent.data = android.net.Uri.parse("package:${context.packageName}")
+                context.startActivity(intent)
+            }
+        }
     }
     
     fun hasAllPermissions(): Boolean {

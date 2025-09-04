@@ -16,15 +16,21 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import timber.log.Timber
 
+/**
+ * UI state for simple host screen
+ */
 data class SimpleHostUiState(
-    val roomName: String = "",
     val isHosting: Boolean = false,
     val isStreaming: Boolean = false,
+    val roomName: String = "",
     val streamingMode: AudioStreamingMode = AudioStreamingMode.MICROPHONE,
     val connectedClients: Set<String> = emptySet(),
     val audioLevel: Float = 0f,
     val hasPermissions: Boolean = false,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val wifiStateMessage: String? = null,
+    val isPreparingHotspot: Boolean = false,
+    val hotspotReadiness: io.github.gauravyad69.partysync.network.hotspot.HotspotReadinessResult? = null
 )
 
 /**
@@ -33,7 +39,7 @@ data class SimpleHostUiState(
  */
 class SimpleHostViewModel(application: Application) : AndroidViewModel(application) {
     
-    private val networkManager = SimpleNetworkManager(application)
+    private val hotspotManager = io.github.gauravyad69.partysync.network.hotspot.HotspotManager(application)
     private val audioStreamingManager = AudioStreamingManager(application, KtorAudioStreamProtocol())
     private val permissionHandler = PermissionHandler(application)
     
@@ -42,26 +48,50 @@ class SimpleHostViewModel(application: Application) : AndroidViewModel(applicati
     
     init {
         checkPermissions()
-        observeNetworkState()
+        observeHotspotState()
         observeAudioState()
+        checkHotspotReadiness()
     }
     
     private fun checkPermissions() {
+        val hasBasicPermissions = permissionHandler.hasAllPermissions()
+        val missingPermissions = permissionHandler.getMissingPermissions()
+        val specialPermissions = permissionHandler.getHotspotSpecialPermissions()
+        
         _uiState.value = _uiState.value.copy(
-            hasPermissions = permissionHandler.hasAllPermissions()
+            hasPermissions = hasBasicPermissions // Allow starting even without WRITE_SETTINGS for testing
+        )
+        
+        Timber.d("🔒 Permission check:")
+        Timber.d("  - Basic permissions: $hasBasicPermissions")
+        Timber.d("  - Missing permissions: $missingPermissions")
+        Timber.d("  - Special permissions needed: $specialPermissions")
+        Timber.d("  - Button enabled: $hasBasicPermissions")
+    }
+    
+    private fun checkHotspotReadiness() {
+        val readiness = hotspotManager.checkHotspotReadiness()
+        _uiState.value = _uiState.value.copy(
+            hotspotReadiness = readiness
         )
     }
     
-    private fun observeNetworkState() {
+    private fun observeHotspotState() {
         viewModelScope.launch {
-            networkManager.isHosting.collectLatest { isHosting ->
+            hotspotManager.isHosting.collectLatest { isHosting ->
                 _uiState.value = _uiState.value.copy(isHosting = isHosting)
             }
         }
         
         viewModelScope.launch {
-            networkManager.connectedClients.collectLatest { clients ->
+            hotspotManager.connectedClients.collectLatest { clients ->
                 _uiState.value = _uiState.value.copy(connectedClients = clients)
+            }
+        }
+        
+        viewModelScope.launch {
+            hotspotManager.wifiStateMessage.collectLatest { message ->
+                _uiState.value = _uiState.value.copy(wifiStateMessage = message)
             }
         }
     }
@@ -100,9 +130,10 @@ class SimpleHostViewModel(application: Application) : AndroidViewModel(applicati
      * Start hosting a room
      */
     fun startHosting() {
-        if (!_uiState.value.hasPermissions) {
+        val missingPermissions = permissionHandler.getMissingPermissions()
+        if (missingPermissions.isNotEmpty()) {
             _uiState.value = _uiState.value.copy(
-                errorMessage = "Missing required permissions"
+                errorMessage = "Missing permissions: ${missingPermissions.joinToString(", ")}"
             )
             return
         }
@@ -111,9 +142,24 @@ class SimpleHostViewModel(application: Application) : AndroidViewModel(applicati
         
         viewModelScope.launch {
             try {
+                _uiState.value = _uiState.value.copy(
+                    isPreparingHotspot = true,
+                    errorMessage = null
+                )
+                
                 Timber.d("🚀 Starting hotspot host for room: $roomName")
                 
-                val result = networkManager.startHost(roomName)
+                // Check hotspot readiness first
+                val readiness = hotspotManager.checkHotspotReadiness()
+                if (!readiness.isReady) {
+                    val issues = readiness.issues.joinToString(", ")
+                    _uiState.value = _uiState.value.copy(
+                        errorMessage = "Device not ready: $issues"
+                    )
+                    return@launch
+                }
+                
+                val result = hotspotManager.startHosting(roomName)
                 if (result.isSuccess) {
                     Timber.d("✅ Host started successfully")
                     _uiState.value = _uiState.value.copy(
@@ -123,7 +169,19 @@ class SimpleHostViewModel(application: Application) : AndroidViewModel(applicati
                 } else {
                     val error = result.exceptionOrNull()?.message ?: "Failed to start host"
                     Timber.e("❌ Failed to start host: $error")
-                    _uiState.value = _uiState.value.copy(errorMessage = error)
+                    
+                    // Provide specific guidance for common hotspot failures
+                    val userFriendlyError = when {
+                        error.contains("ERROR_TETHERING_DISALLOWED") || error.contains("disconnect from WiFi") -> 
+                            "Cannot start hotspot while connected to WiFi. Please disconnect from your current WiFi network and try again."
+                        error.contains("ERROR_INCOMPATIBLE_MODE") -> 
+                            "WiFi is in an incompatible mode. Try turning WiFi off and on again."
+                        error.contains("ERROR_NO_CHANNEL") -> 
+                            "No WiFi channel available. Try again in a moment."
+                        else -> error
+                    }
+                    
+                    _uiState.value = _uiState.value.copy(errorMessage = userFriendlyError)
                 }
                 
             } catch (e: Exception) {
@@ -131,6 +189,8 @@ class SimpleHostViewModel(application: Application) : AndroidViewModel(applicati
                 _uiState.value = _uiState.value.copy(
                     errorMessage = e.message ?: "Unknown error"
                 )
+            } finally {
+                _uiState.value = _uiState.value.copy(isPreparingHotspot = false)
             }
         }
     }
@@ -154,7 +214,7 @@ class SimpleHostViewModel(application: Application) : AndroidViewModel(applicati
                     mode = _uiState.value.streamingMode,
                     connectionType = io.github.gauravyad69.partysync.network.ConnectionType.LocalHotspot,
                     roomName = _uiState.value.roomName.ifEmpty { "PartySync_${System.currentTimeMillis()}" },
-                    hostAddress = networkManager.getHostIP()
+                    hostAddress = hotspotManager.getConnectionInfo().hostIP
                 )
                 
                 val success = audioStreamingManager.startHostStreaming(config)
@@ -198,20 +258,113 @@ class SimpleHostViewModel(application: Application) : AndroidViewModel(applicati
     fun stopHosting() {
         viewModelScope.launch {
             try {
-                Timber.d("🛑 Stopping host...")
+                Timber.d("🛑 Stopping hosting...")
                 
                 // Stop streaming first
-                audioStreamingManager.stopStreaming()
+                if (_uiState.value.isStreaming) {
+                    stopStreaming()
+                }
                 
                 // Then stop hosting
-                networkManager.disconnect()
+                hotspotManager.disconnect()
                 
-                _uiState.value = _uiState.value.copy(errorMessage = null)
+                _uiState.value = _uiState.value.copy(
+                    roomName = "",
+                    errorMessage = null
+                )
                 
             } catch (e: Exception) {
-                Timber.e(e, "❌ Error stopping host")
+                Timber.e(e, "❌ Error stopping hosting")
+                _uiState.value = _uiState.value.copy(
+                    errorMessage = e.message ?: "Error stopping host"
+                )
             }
         }
+    }
+    
+    /**
+     * Refresh hotspot readiness check
+     */
+    fun refreshHotspotReadiness() {
+        checkHotspotReadiness()
+    }
+    
+    /**
+     * Help users disconnect from WiFi to enable hotspot
+     */
+    fun disconnectFromWifi() {
+        viewModelScope.launch {
+            try {
+                _uiState.value = _uiState.value.copy(
+                    wifiStateMessage = "Disconnecting from WiFi..."
+                )
+                
+                val result = hotspotManager.prepareForHosting()
+                if (result.isSuccess) {
+                    _uiState.value = _uiState.value.copy(
+                        wifiStateMessage = "Ready to start hotspot",
+                        errorMessage = null
+                    )
+                    // Refresh readiness after disconnecting
+                    checkHotspotReadiness()
+                } else {
+                    _uiState.value = _uiState.value.copy(
+                        errorMessage = "Failed to disconnect: ${result.exceptionOrNull()?.message}"
+                    )
+                }
+            } catch (e: Exception) {
+                _uiState.value = _uiState.value.copy(
+                    errorMessage = "Error disconnecting: ${e.message}"
+                )
+            }
+        }
+    }
+    
+    /**
+     * Request write settings permission if needed
+     */
+    fun requestWriteSettingsPermission(activity: android.app.Activity) {
+        permissionHandler.requestWriteSettingsPermission(activity)
+    }
+    
+    /**
+     * Get hotspot readiness issues for UI display
+     */
+    fun getHotspotIssues(): List<String> {
+        return _uiState.value.hotspotReadiness?.issues ?: emptyList()
+    }
+    
+    /**
+     * Check if device needs user intervention
+     */
+    fun needsUserIntervention(): Boolean {
+        return hotspotManager.needsUserIntervention()
+    }
+    
+    /**
+     * Refresh permissions and readiness checks
+     */
+    fun refreshPermissions() {
+        checkPermissions()
+        checkHotspotReadiness()
+    }
+
+    /**
+     * Get diagnostic information for troubleshooting
+     */
+    fun getDiagnosticInfo(): String {
+        return hotspotManager.getDiagnosticInfo()
+    }
+
+    /**
+     * Log diagnostic info for debugging
+     */
+    fun logDiagnosticInfo() {
+        val diagnosticInfo = getDiagnosticInfo()
+        Timber.d(diagnosticInfo)
+        _uiState.value = _uiState.value.copy(
+            wifiStateMessage = "Diagnostic info logged - check app logs"
+        )
     }
     
     /**

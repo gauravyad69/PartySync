@@ -8,7 +8,6 @@ import io.github.gauravyad69.partysync.audio.AudioStreamingManager
 import io.github.gauravyad69.partysync.audio.AudioStreamingMode
 import io.github.gauravyad69.partysync.audio.KtorAudioStreamProtocol
 import io.github.gauravyad69.partysync.network.hotspot.HotspotRoom
-import io.github.gauravyad69.partysync.network.hotspot.SimpleNetworkManager
 import io.github.gauravyad69.partysync.utils.PermissionHandler
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -46,7 +45,8 @@ data class SimpleJoinUiState(
  */
 class SimpleJoinViewModel(application: Application) : AndroidViewModel(application) {
 
-    private val networkManager = SimpleNetworkManager(application)
+    private val hotspotManager =
+        io.github.gauravyad69.partysync.network.hotspot.HotspotManager(application)
     private val audioStreamingManager =
         AudioStreamingManager(application, KtorAudioStreamProtocol())
     private val audioPlaybackManager = AudioPlaybackManager()
@@ -57,20 +57,20 @@ class SimpleJoinViewModel(application: Application) : AndroidViewModel(applicati
 
     init {
         checkPermissions()
-        observeNetworkState()
+        observeHotspotState()
         observeAudioState()
         initializeAudioPlayback()
     }
 
     private fun checkPermissions() {
         _uiState.value = _uiState.value.copy(
-            hasPermissions = permissionHandler.hasAllPermissions()
+            hasPermissions = permissionHandler.hasHotspotPermissions()
         )
     }
 
-    private fun observeNetworkState() {
+    private fun observeHotspotState() {
         viewModelScope.launch {
-            networkManager.isConnected.collectLatest { isConnected ->
+            hotspotManager.isConnected.collectLatest { isConnected ->
                 _uiState.value = _uiState.value.copy(isConnected = isConnected)
 
                 if (isConnected) {
@@ -81,7 +81,7 @@ class SimpleJoinViewModel(application: Application) : AndroidViewModel(applicati
         }
 
         viewModelScope.launch {
-            networkManager.availableRooms.collectLatest { rooms ->
+            hotspotManager.availableRooms.collectLatest { rooms ->
                 _uiState.value = _uiState.value.copy(availableRooms = rooms)
             }
         }
@@ -124,7 +124,7 @@ class SimpleJoinViewModel(application: Application) : AndroidViewModel(applicati
 
                 // Start continuous scanning
                 repeat(10) { // Scan for 10 seconds
-                    val rooms = networkManager.scanForRooms()
+                    val rooms = hotspotManager.scanForRooms()
                     Timber.d("📡 Found ${rooms.size} rooms")
 
                     delay(1000) // Scan every second
@@ -168,7 +168,7 @@ class SimpleJoinViewModel(application: Application) : AndroidViewModel(applicati
 
                 Timber.d("🔗 Connecting to room: ${room.name}")
 
-                val result = networkManager.joinRoom(room)
+                val result = hotspotManager.connectToRoom(room)
                 if (result.isSuccess) {
                     Timber.d("✅ Connected to room: ${room.name}")
                     _uiState.value = _uiState.value.copy(
@@ -207,8 +207,8 @@ class SimpleJoinViewModel(application: Application) : AndroidViewModel(applicati
             try {
                 Timber.d("🎵 Starting audio playback...")
 
-                val hostIP = networkManager.getHostIP()
-                val audioPort = networkManager.getAudioPort()
+                val hostIP = hotspotManager.getConnectionInfo().hostIP
+                val audioPort = hotspotManager.getConnectionInfo().audioPort
 
                 if (hostIP == null) {
                     Timber.e("❌ No host IP available")
@@ -287,7 +287,7 @@ class SimpleJoinViewModel(application: Application) : AndroidViewModel(applicati
                 stopAudioPlayback()
 
                 // Then disconnect network
-                networkManager.disconnect()
+                hotspotManager.disconnect()
 
                 _uiState.value = _uiState.value.copy(
                     connectedRoomName = null,
@@ -329,7 +329,7 @@ class SimpleJoinViewModel(application: Application) : AndroidViewModel(applicati
         _uiState.value = _uiState.value.copy(isScanning = true, errorMessage = null)
         viewModelScope.launch {
             try {
-                val rooms = networkManager.scanForRooms()
+                val rooms = hotspotManager.scanForRooms()
                 _uiState.value = _uiState.value.copy(
                     isScanning = false,
                     availableRooms = rooms
@@ -350,7 +350,7 @@ class SimpleJoinViewModel(application: Application) : AndroidViewModel(applicati
     fun cancelConnection() {
         Timber.d("🚫 Cancelling connection...")
         viewModelScope.launch {
-            networkManager.disconnect()
+            hotspotManager.disconnect()
             _uiState.value = _uiState.value.copy(
                 isConnecting = false,
                 isScanning = false,
@@ -364,8 +364,8 @@ class SimpleJoinViewModel(application: Application) : AndroidViewModel(applicati
      */
     fun updateVolume(volume: Float) {
         _uiState.value = _uiState.value.copy(volume = volume)
-        // TODO: Implement volume control when AudioPlaybackManager supports it
-        // audioPlaybackManager.setVolume(volume)
+        // For the simplified hotspot implementation, volume control will be added later
+        // when we implement proper audio session management
         Timber.d("🔊 Volume updated to: $volume")
     }
 

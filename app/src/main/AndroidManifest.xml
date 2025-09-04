@@ -52,6 +52,14 @@
     <!-- For Android 10+ WiFi management -->
     <uses-permission android:name="android.permission.NETWORK_SETTINGS" 
         tools:ignore="ProtectedPermissions" />
+    
+    <!-- Tethering permissions for hotspot -->
+    <uses-permission android:name="android.permission.TETHER_PRIVILEGED" 
+        tools:ignore="ProtectedPermissions" />
+        
+    <!-- Override WiFi state for hotspot creation -->
+    <uses-permission android:name="android.permission.OVERRIDE_WIFI_CONFIG"
+        tools:ignore="ProtectedPermissions" />
 
     <application
         android:name=".PartySyncApplication"

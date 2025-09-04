@@ -112,19 +112,19 @@ fun SimpleJoinScreen(
 
                         InstructionCard(
                             step = "2",
-                            instruction = "Look for a network named 'PartySync_[RoomName]'",
+                            instruction = "Connect to the host's WiFi hotspot",
                             icon = Icons.Default.Wifi
                         )
 
                         InstructionCard(
                             step = "3",
-                            instruction = "Connect using password: 'partysync123'",
+                            instruction = "Ask the host for the hotspot name and password",
                             icon = Icons.Default.Lock
                         )
 
                         InstructionCard(
                             step = "4",
-                            instruction = "Return to this app and tap 'Connect'",
+                            instruction = "Return to this app and tap 'Connect to Room'",
                             icon = Icons.Default.ArrowBack
                         )
                     }
