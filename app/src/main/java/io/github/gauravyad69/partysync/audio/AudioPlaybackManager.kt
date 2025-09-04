@@ -71,22 +71,27 @@ class AudioPlaybackManager {
      */
     fun initialize(): Boolean {
         return try {
+            Log.d(tag, "=== INITIALIZING AUDIO PLAYBACK ===")
             if (audioTrack != null) {
                 Log.w(tag, "AudioTrack already initialized")
                 return true
             }
             
+            Log.d(tag, "Creating AudioAttributes...")
             val audioAttributes = AudioAttributes.Builder()
                 .setUsage(AudioAttributes.USAGE_MEDIA)
                 .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                 .build()
             
+            Log.d(tag, "Creating AudioFormat (sampleRate=$SAMPLE_RATE, channels=$CHANNEL_CONFIG, encoding=$AUDIO_FORMAT)...")
             val audioFormat = AudioFormat.Builder()
                 .setSampleRate(SAMPLE_RATE)
                 .setChannelMask(CHANNEL_CONFIG)
                 .setEncoding(AUDIO_FORMAT)
                 .build()
             
+            Log.d(tag, "Calculated buffer size: $bufferSize bytes")
+            Log.d(tag, "Creating AudioTrack...")
             audioTrack = AudioTrack(
                 audioAttributes,
                 audioFormat,
@@ -96,17 +101,19 @@ class AudioPlaybackManager {
             )
             
             val state = audioTrack?.state
+            Log.d(tag, "AudioTrack created with state: $state")
             if (state == AudioTrack.STATE_INITIALIZED) {
                 Log.d(tag, "AudioTrack initialized successfully with buffer size: $bufferSize")
                 true
             } else {
                 Log.e(tag, "Failed to initialize AudioTrack, state: $state")
+                Log.e(tag, "AudioTrack details: sessionId=${audioTrack?.audioSessionId}, playbackRate=${audioTrack?.playbackRate}")
                 audioTrack?.release()
                 audioTrack = null
                 false
             }
         } catch (e: Exception) {
-            Log.e(tag, "Error initializing AudioTrack", e)
+            Log.e(tag, "Exception initializing AudioTrack", e)
             false
         }
     }
@@ -115,6 +122,7 @@ class AudioPlaybackManager {
      * Start audio playback
      */
     fun startPlayback() {
+        Log.d(tag, "=== STARTING AUDIO PLAYBACK ===")
         if (_isPlaying.value) {
             Log.w(tag, "Audio playback already running")
             return
@@ -126,14 +134,20 @@ class AudioPlaybackManager {
         }
         
         try {
+            Log.d(tag, "Starting AudioTrack playback...")
             audioTrack?.play()
+            val playState = audioTrack?.playState
+            Log.d(tag, "AudioTrack play state after start: $playState")
+            
             _isPlaying.value = true
             
+            Log.d(tag, "Starting playback loop coroutine...")
             playbackJob = playbackScope.launch {
+                Log.d(tag, "=== PLAYBACK LOOP COROUTINE STARTED ===")
                 playbackLoop()
             }
             
-            Log.d(tag, "Audio playback started")
+            Log.d(tag, "Audio playback started successfully")
         } catch (e: Exception) {
             Log.e(tag, "Error starting audio playback", e)
             _isPlaying.value = false
@@ -174,13 +188,16 @@ class AudioPlaybackManager {
      */
     fun addAudioPacket(packet: AudioPacket) {
         if (!packet.isValid()) {
-            Log.w(tag, "Dropping invalid audio packet")
+            Log.w(tag, "Dropping invalid audio packet (seq=${packet.sequenceNumber})")
             return
         }
         
-        Log.d(tag, "Received audio packet: seq=${packet.sequenceNumber}, size=${packet.audioData.size}")
+        Log.d(tag, "=== RECEIVED AUDIO PACKET ===")
+        Log.d(tag, "Packet details: seq=${packet.sequenceNumber}, timestamp=${packet.timestamp}, size=${packet.audioData.size}")
         
         synchronized(bufferLock) {
+            val bufferSizeBefore = audioBuffer.size
+            
             // Initialize base timestamp on first packet
             if (baseTimestamp == 0L) {
                 baseTimestamp = packet.timestamp
@@ -208,6 +225,9 @@ class AudioPlaybackManager {
             audioBuffer.offer(packet)
             lastSequenceNumber = max(lastSequenceNumber, packet.sequenceNumber)
             
+            val bufferSizeAfter = audioBuffer.size
+            Log.d(tag, "Added packet to buffer (buffer size: $bufferSizeBefore -> $bufferSizeAfter)")
+            
             // Remove old packets to prevent buffer overflow
             while (audioBuffer.size > getMaxBufferPackets()) {
                 val droppedPacket = audioBuffer.poll()
@@ -219,6 +239,7 @@ class AudioPlaybackManager {
             
             // Update buffer level
             updateBufferLevel()
+            Log.v(tag, "Buffer level updated to: ${_bufferLevel.value}")
         }
     }
     
@@ -226,17 +247,29 @@ class AudioPlaybackManager {
      * Main playback loop
      */
     private suspend fun playbackLoop() {
+        Log.d(tag, "=== PLAYBACK LOOP STARTED ===")
         val playBuffer = ByteArray(getTargetBufferSizeBytes())
+        Log.d(tag, "Playback buffer size: ${playBuffer.size} bytes")
         
+        var loopCount = 0
         while (currentCoroutineContext().isActive && _isPlaying.value) {
             try {
+                loopCount++
+                if (loopCount % 100 == 1) { // Log every 100 loops to avoid spam
+                    Log.v(tag, "Playback loop iteration $loopCount")
+                }
+                
                 val audioData = getNextAudioChunk(playBuffer.size)
                 
                 if (audioData.isNotEmpty()) {
+                    Log.v(tag, "Writing ${audioData.size} bytes to AudioTrack")
                     val bytesWritten = audioTrack?.write(audioData, 0, audioData.size) ?: 0
                     
                     if (bytesWritten > 0) {
                         packetsPlayed++
+                        if (packetsPlayed % 50 == 0L) { // Log every 50 packets
+                            Log.d(tag, "Played $packetsPlayed packets so far")
+                        }
                         
                         // Calculate and update latency
                         val currentTime = System.currentTimeMillis()
@@ -253,6 +286,9 @@ class AudioPlaybackManager {
                     }
                 } else {
                     // No data available, wait briefly
+                    if (loopCount % 50 == 1) { // Log occasionally
+                        Log.v(tag, "No audio data available, waiting...")
+                    }
                     delay(10)
                 }
                 
@@ -261,10 +297,11 @@ class AudioPlaybackManager {
                 
             } catch (e: Exception) {
                 if (currentCoroutineContext().isActive) {
-                    Log.e(tag, "Error in playback loop", e)
+                    Log.e(tag, "Error in playback loop (iteration $loopCount)", e)
                 }
             }
         }
+        Log.d(tag, "=== PLAYBACK LOOP ENDED ===")
     }
     
     /**
@@ -278,8 +315,12 @@ class AudioPlaybackManager {
             // Wait for minimum buffer before starting playback
             val bufferMs = getCurrentBufferMs()
             if (bufferMs < MIN_BUFFER_MS && packetsPlayed == 0L) {
+                Log.v(tag, "Not enough buffer yet (${bufferMs}ms < ${MIN_BUFFER_MS}ms), waiting...")
                 return ByteArray(0) // Not enough buffer yet
             }
+            
+            val packetCount = audioBuffer.size
+            Log.v(tag, "Getting audio chunk from buffer (${packetCount} packets available, bufferMs=${bufferMs}ms)")
             
             // Collect audio data from packets
             while (audioBuffer.isNotEmpty() && bytesCollected < maxSize) {
@@ -295,6 +336,7 @@ class AudioPlaybackManager {
                     )
                     
                     bytesCollected += bytesToCopy
+                    Log.v(tag, "Collected ${bytesToCopy} bytes from packet ${packet.sequenceNumber}")
                     
                     // If packet doesn't fit completely, we should ideally put remainder back
                     // For simplicity, we'll just move to next packet

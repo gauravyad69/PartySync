@@ -166,6 +166,7 @@ class AudioStreamingManager(
         }
         
         microphoneManager.startCapture { audioData ->
+            Log.v(tag, "Microphone captured ${audioData.size} bytes, broadcasting to clients")
             audioStreamProtocol.broadcastAudioPacket(audioData)
         }
         
@@ -203,6 +204,7 @@ class AudioStreamingManager(
         }
         
         systemAudioManager.startCapture { audioData ->
+            Log.v(tag, "System audio captured ${audioData.size} bytes, broadcasting to clients")
             audioStreamProtocol.broadcastAudioPacket(audioData)
         }
         

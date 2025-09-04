@@ -122,9 +122,11 @@ class MicrophoneAudioManager {
 
                 val buffer = ByteArray(bufferSize)
                 Log.d(tag, "Started microphone capture")
-
+                
+                var captureCount = 0L
                 while (isActive && _isCapturing.value) {
                     val bytesRead = audioRecord?.read(buffer, 0, buffer.size) ?: 0
+                    captureCount++
 
                     if (bytesRead > 0) {
                         // Apply microphone gain
@@ -138,6 +140,11 @@ class MicrophoneAudioManager {
 
                         // Send processed audio
                         onAudioDataCaptured?.invoke(processedAudio.copyOf(bytesRead))
+                        
+                        // Log occasionally to verify data is being captured and sent
+                        if (captureCount % 100 == 1L) {
+                            Log.v(tag, "Audio data captured: ${bytesRead} bytes, level: $smoothedAudioLevel, callback: ${onAudioDataCaptured != null}")
+                        }
 
                         delay(10) // Small delay to prevent overwhelming
                     } else {

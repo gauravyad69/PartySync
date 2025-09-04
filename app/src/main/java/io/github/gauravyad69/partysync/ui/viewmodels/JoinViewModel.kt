@@ -74,30 +74,39 @@ class JoinViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun initializeAudioPlayback() {
+        Log.d("JoinViewModel", "=== INITIALIZING AUDIO PLAYBACK ===")
+        
         // Initialize audio playback manager
-        audioPlaybackManager.initialize()
+        val initResult = audioPlaybackManager.initialize()
+        Log.d("JoinViewModel", "AudioPlaybackManager initialization result: $initResult")
 
         // Observe audio playback states
         viewModelScope.launch {
             audioPlaybackManager.isPlaying.collectLatest { isPlaying ->
+                Log.d("JoinViewModel", "Audio playing state changed: $isPlaying")
                 _uiState.value = _uiState.value.copy(isPlayingAudio = isPlaying)
             }
         }
 
         viewModelScope.launch {
             audioPlaybackManager.bufferLevel.collectLatest { level ->
+                Log.v("JoinViewModel", "Buffer level changed: $level")
                 _uiState.value = _uiState.value.copy(bufferLevel = level)
             }
         }
 
         viewModelScope.launch {
             audioPlaybackManager.playbackLatency.collectLatest { latency ->
+                Log.v("JoinViewModel", "Playback latency changed: ${latency}ms")
                 _uiState.value = _uiState.value.copy(playbackLatency = latency)
             }
         }
 
         // Set up audio stream protocol for receiving
+        Log.d("JoinViewModel", "Setting up audio packet callback...")
         audioStreamProtocol.setOnAudioPacketReceived { packet, hostId ->
+            Log.d("JoinViewModel", "=== AUDIO PACKET RECEIVED CALLBACK ===")
+            Log.d("JoinViewModel", "Received audio packet from $hostId: seq=${packet.sequenceNumber}, size=${packet.audioData.size}")
             // Add received audio packet to playback buffer
             audioPlaybackManager.addAudioPacket(packet)
         }
@@ -152,10 +161,20 @@ class JoinViewModel(application: Application) : AndroidViewModel(application) {
 
         viewModelScope.launch(Dispatchers.IO) {
             try {
+                Log.d("JoinViewModel", "=== STARTING AUDIO PLAYBACK ===")
+                Log.d("JoinViewModel", "Host address: $hostAddress, port: $port")
+                
+                // Test UDP connectivity first
+                Log.d("JoinViewModel", "Testing UDP connectivity...")
+                val connectivityTest = testUdpConnectivity(hostAddress, port)
+                Log.d("JoinViewModel", "UDP connectivity test result: $connectivityTest")
+                
                 // Parse host address on background thread
                 hostAudioAddress = InetSocketAddress(hostAddress, port)
+                Log.d("JoinViewModel", "Resolved host address: $hostAudioAddress")
 
                 // Start audio stream client
+                Log.d("JoinViewModel", "Starting audio stream client...")
                 if (!audioStreamProtocol.startAsClient()) {
                     Log.e("JoinViewModel", "Failed to start audio stream client")
                     // Reset state on failure
@@ -165,18 +184,22 @@ class JoinViewModel(application: Application) : AndroidViewModel(application) {
                     return@launch
                 }
 
+                Log.d("JoinViewModel", "Registering with server...")
                 // Register with the server
                 audioStreamProtocol.registerWithServer(hostAudioAddress!!)
 
+                Log.d("JoinViewModel", "Setting up packet reception callback (again for safety)...")
                 // Set up packet reception
-                audioStreamProtocol.setOnAudioPacketReceived { packet, _ ->
+                audioStreamProtocol.setOnAudioPacketReceived { packet, hostId ->
+                    Log.d("JoinViewModel", "Audio packet received in startAudioPlayback callback: seq=${packet.sequenceNumber}")
                     audioPlaybackManager.addAudioPacket(packet)
                 }
 
+                Log.d("JoinViewModel", "Starting audio playback manager...")
                 // Start audio playback
                 audioPlaybackManager.startPlayback()
 
-                Log.d("JoinViewModel", "Audio playback started for host: $hostAddress:$port")
+                Log.d("JoinViewModel", "Audio playback setup completed for host: $hostAddress:$port")
 
             } catch (e: Exception) {
                 Log.e("JoinViewModel", "Failed to start audio playback", e)
@@ -447,7 +470,7 @@ class JoinViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun isValidIPAddress(address: String): Boolean {
-        return try {
+        val isValid = try {
             val parts = address.split(".")
             if (parts.size != 4) return false
             parts.forEach { part ->
@@ -457,6 +480,37 @@ class JoinViewModel(application: Application) : AndroidViewModel(application) {
             true
         } catch (e: Exception) {
             false
+        }
+        Log.d("JoinViewModel", "IP address validation for '$address': $isValid")
+        return isValid
+    }
+
+    /**
+     * Test UDP connectivity to the host
+     */
+    private suspend fun testUdpConnectivity(hostAddress: String, port: Int): Boolean {
+        return withContext(Dispatchers.IO) {
+            try {
+                Log.d("JoinViewModel", "=== TESTING UDP CONNECTIVITY ===")
+                Log.d("JoinViewModel", "Target: $hostAddress:$port")
+                
+                val socket = java.net.DatagramSocket()
+                socket.soTimeout = 5000 // 5 second timeout
+                
+                val testMessage = "TEST_UDP_CONNECTIVITY".toByteArray()
+                val address = java.net.InetAddress.getByName(hostAddress)
+                val packet = java.net.DatagramPacket(testMessage, testMessage.size, address, port)
+                
+                Log.d("JoinViewModel", "Sending test UDP packet...")
+                socket.send(packet)
+                Log.d("JoinViewModel", "Test UDP packet sent successfully")
+                
+                socket.close()
+                true
+            } catch (e: Exception) {
+                Log.e("JoinViewModel", "UDP connectivity test failed", e)
+                false
+            }
         }
     }
 
